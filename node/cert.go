@@ -1,100 +1,266 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
-	"github.com/wyx2685/v2node/common/file"
+	panel "github.com/wyx2685/v2node/api/v2board"
 )
 
-func (c *Controller) renewCertTask(_ context.Context) error {
-	l, err := NewLego(c.info.Common.CertInfo)
-	if err != nil {
-		log.WithField("tag", c.tag).Info("new lego error: ", err)
-		return nil
+func validateCertPath(p string) error {
+	if p == "" {
+		return errors.New("cert file path or key file path not exist")
 	}
-	err = l.RenewCert()
-	if err != nil {
-		log.WithField("tag", c.tag).Info("renew cert error: ", err)
-		return nil
+	if strings.ContainsRune(p, 0) {
+		return errors.New("cert file path contains null byte")
+	}
+	if slices.Contains(strings.Split(filepath.ToSlash(p), "/"), "..") {
+		return errors.New("cert file path contains path traversal")
+	}
+	if slices.Contains(strings.Split(filepath.ToSlash(filepath.Clean(p)), "/"), "..") {
+		return errors.New("cert file path contains path traversal")
 	}
 	return nil
 }
 
-func (c *Controller) requestCert() error {
+func isExistingCertValidForDomain(certPath, keyPath, domain string) bool {
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil || len(pair.Certificate) == 0 {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return false
+	}
+	if time.Now().Add(5 * time.Minute).After(leaf.NotAfter) {
+		return false
+	}
+	domain = strings.TrimSpace(domain)
+	if domain != "" {
+		if err := leaf.VerifyHostname(domain); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func computeCertPairHash(certPath, keyPath string) ([32]byte, bool) {
+	if certPath == "" || keyPath == "" {
+		return [32]byte{}, false
+	}
+	certBytes, err := os.ReadFile(certPath)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	keyBytes, err := os.ReadFile(keyPath)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	h := sha256.New()
+	_, _ = h.Write(certBytes)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(keyBytes)
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, true
+}
+
+func (c *Controller) recordCertHashLocked() {
+	if c.info == nil || c.info.Common == nil || c.info.Common.CertInfo == nil {
+		c.hasCertHash = false
+		return
+	}
+	cert := c.info.Common.CertInfo
+	if cert.CertMode == "none" || cert.CertMode == "" {
+		c.hasCertHash = false
+		return
+	}
+	sum, ok := computeCertPairHash(cert.CertFile, cert.KeyFile)
+	c.certHash = sum
+	c.hasCertHash = ok
+}
+
+func (c *Controller) checkCertFileUpdatedLocked() bool {
+	if c.info == nil || c.info.Security != panel.Tls || c.info.Common == nil || c.info.Common.CertInfo == nil {
+		return false
+	}
 	cert := c.info.Common.CertInfo
 	switch cert.CertMode {
+	case "file", "dns", "http", "remote":
+	default:
+		return false
+	}
+	sum, ok := computeCertPairHash(cert.CertFile, cert.KeyFile)
+	if !ok {
+		return false
+	}
+	if !c.hasCertHash || sum != c.certHash {
+		c.certHash = sum
+		c.hasCertHash = true
+		return true
+	}
+	return false
+}
+
+func (c *Controller) reloadCertInboundLocked() {
+	if c.info == nil {
+		return
+	}
+	c.recordCertHashLocked()
+	if err := c.reloadInboundLocked(c.info); err != nil {
+		log.WithFields(log.Fields{"tag": c.tag, "err": err}).Warn("Hot reload cert inbound failed, requesting full reload")
+		c.triggerFullReload()
+	}
+}
+
+func (c *Controller) renewCertTask(_ context.Context) error {
+	c.mu.Lock()
+	if c.info == nil || c.info.Common == nil || c.info.Common.CertInfo == nil {
+		c.mu.Unlock()
+		return nil
+	}
+	certInfo := c.info.Common.CertInfo
+	tag := c.tag
+	c.mu.Unlock()
+
+	renewed, err := renewCertACME(certInfo)
+	if err != nil {
+		log.WithField("tag", tag).Info("renew cert error: ", err)
+		return nil
+	}
+	if renewed {
+		log.WithField("tag", tag).Info("Certificate renewed, reloading inbound")
+		c.mu.Lock()
+		c.reloadCertInboundLocked()
+		c.mu.Unlock()
+	}
+	return nil
+}
+
+func (c *Controller) requestCertLocked() error {
+	cert := c.info.Common.CertInfo
+	if cert == nil {
+		return errors.New("cert info is nil")
+	}
+	switch cert.CertMode {
 	case "none", "":
+		c.hasCertHash = false
+		return nil
 	case "file":
-		if cert.CertFile == "" || cert.KeyFile == "" {
-			return fmt.Errorf("cert file path or key file path not exist")
+		if err := validateCertPath(cert.CertFile); err != nil {
+			return err
+		}
+		if err := validateCertPath(cert.KeyFile); err != nil {
+			return err
 		}
 	case "dns", "http":
-		if cert.CertFile == "" || cert.KeyFile == "" {
-			return fmt.Errorf("cert file path or key file path not exist")
+		if err := validateCertPath(cert.CertFile); err != nil {
+			return err
 		}
-		if file.IsExist(cert.CertFile) && file.IsExist(cert.KeyFile) {
+		if err := validateCertPath(cert.KeyFile); err != nil {
+			return err
+		}
+		if isExistingCertValidForDomain(cert.CertFile, cert.KeyFile, cert.CertDomain) {
+			c.recordCertHashLocked()
 			return nil
 		}
-		l, err := NewLego(cert)
-		if err != nil {
-			return fmt.Errorf("create lego object error: %s", err)
-		}
-		err = l.CreateCert()
-		if err != nil {
-			return fmt.Errorf("create lego cert error: %s", err)
+		if err := createCertACME(cert); err != nil {
+			return err
 		}
 	case "self":
-		if cert.CertFile == "" || cert.KeyFile == "" {
-			return fmt.Errorf("cert file path or key file path not exist")
+		if err := validateCertPath(cert.CertFile); err != nil {
+			return err
 		}
-		if file.IsExist(cert.CertFile) && file.IsExist(cert.KeyFile) {
+		if err := validateCertPath(cert.KeyFile); err != nil {
+			return err
+		}
+		if isExistingCertValidForDomain(cert.CertFile, cert.KeyFile, cert.CertDomain) {
+			c.recordCertHashLocked()
 			return nil
 		}
-		err := generateSelfSslCertificate(
-			cert.CertDomain,
-			cert.CertFile,
-			cert.KeyFile)
-		if err != nil {
+		if err := generateSelfSslCertificate(cert.CertDomain, cert.CertFile, cert.KeyFile); err != nil {
 			return fmt.Errorf("generate self cert error: %s", err)
 		}
 	case "remote":
-		if cert.CertFile == "" || cert.KeyFile == "" {
-			return fmt.Errorf("cert file path or key file path not exist")
+		if err := validateCertPath(cert.CertFile); err != nil {
+			return err
 		}
-		if file.IsExist(cert.CertFile) && file.IsExist(cert.KeyFile) {
-			return nil
+		if err := validateCertPath(cert.KeyFile); err != nil {
+			return err
 		}
 		if cert.TlsCert == "" || cert.TlsKey == "" {
 			return fmt.Errorf("tls cert or tls key not exist")
 		}
-		if err := os.WriteFile(cert.CertFile, []byte(cert.TlsCert), 0644); err != nil {
+		wantCert := []byte(cert.TlsCert)
+		wantKey := []byte(cert.TlsKey)
+		if _, err := tls.X509KeyPair(wantCert, wantKey); err != nil {
+			return fmt.Errorf("invalid remote cert/key pair: %w", err)
+		}
+		existingCert, certErr := os.ReadFile(cert.CertFile)
+		existingKey, keyErr := os.ReadFile(cert.KeyFile)
+		if certErr == nil && keyErr == nil && bytes.Equal(existingCert, wantCert) && bytes.Equal(existingKey, wantKey) {
+			_ = os.Chmod(cert.KeyFile, 0600)
+			c.recordCertHashLocked()
+			return nil
+		}
+		if err := writeFileAtomic(cert.CertFile, wantCert, 0644); err != nil {
 			return fmt.Errorf("write remote cert error: %s", err)
 		}
-		if err := os.WriteFile(cert.KeyFile, []byte(cert.TlsKey), 0600); err != nil {
+		if err := writeFileAtomic(cert.KeyFile, wantKey, 0600); err != nil {
 			return fmt.Errorf("write remote key error: %s", err)
 		}
 
 	default:
 		return fmt.Errorf("unsupported certmode: %s", cert.CertMode)
 	}
+	c.recordCertHashLocked()
 	return nil
 }
 
+func (c *Controller) requestCert() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.requestCertLocked()
+}
+
 func generateSelfSslCertificate(domain, certPath, keyPath string) error {
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	if domain == "" {
+		domain = "localhost"
+	}
+	if err := validateCertPath(certPath); err != nil {
+		return err
+	}
+	if err := validateCertPath(keyPath); err != nil {
+		return err
+	}
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return err
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serialNumber, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		serialNumber = big.NewInt(time.Now().UnixNano())
+	}
 	tmpl := &x509.Certificate{
 		Version:      3,
-		SerialNumber: big.NewInt(time.Now().Unix()),
+		SerialNumber: serialNumber,
 		Subject: pkix.Name{
 			CommonName: domain,
 		},
@@ -102,33 +268,25 @@ func generateSelfSslCertificate(domain, certPath, keyPath string) error {
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		NotBefore:             time.Now(),
+		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().AddDate(30, 0, 0),
 	}
 	cert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(certPath, os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
-		return err
-	}
-	err = pem.Encode(f, &pem.Block{
+	certPEM := pem.EncodeToMemory(&pem.Block{
 		Type:  "CERTIFICATE",
 		Bytes: cert,
 	})
-	if err != nil {
+	if err := writeFileAtomic(certPath, certPEM, 0644); err != nil {
 		return err
 	}
-	f, err = os.OpenFile(keyPath, os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
-		return err
-	}
-	err = pem.Encode(f, &pem.Block{
-		Type:  "EC PRIVATE KEY",
+	keyPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
 		Bytes: x509.MarshalPKCS1PrivateKey(key),
 	})
-	if err != nil {
+	if err := writeFileAtomic(keyPath, keyPEM, 0600); err != nil {
 		return err
 	}
 	return nil

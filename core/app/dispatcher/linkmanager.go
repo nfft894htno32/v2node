@@ -1,6 +1,7 @@
 package dispatcher
 
 import (
+	"net"
 	sync "sync"
 
 	"github.com/xtls/xray-core/common"
@@ -9,6 +10,7 @@ import (
 
 type ManagedWriter struct {
 	writer  buf.Writer
+	conn    net.Conn
 	manager *LinkManager
 }
 
@@ -27,12 +29,23 @@ type LinkManager struct {
 	closed bool
 }
 
-func (m *LinkManager) AddLink(writer *ManagedWriter, reader buf.Reader) {
+func NewLinkManager() *LinkManager {
+	return &LinkManager{
+		links: make(map[*ManagedWriter]buf.Reader),
+	}
+}
+
+func (m *LinkManager) AddLink(writer *ManagedWriter, reader buf.Reader) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.closed {
-		m.links[writer] = reader
+	if m.closed {
+		return false
 	}
+	if m.links == nil {
+		m.links = make(map[*ManagedWriter]buf.Reader)
+	}
+	m.links[writer] = reader
+	return true
 }
 
 func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
@@ -40,6 +53,9 @@ func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
 	defer m.mu.Unlock()
 	if !m.closed {
 		delete(m.links, writer)
+		if len(m.links) == 0 {
+			m.links = nil
+		}
 	}
 }
 
@@ -52,11 +68,14 @@ func (m *LinkManager) CloseAll() {
 	m.closed = true
 
 	links := m.links
-	m.links = make(map[*ManagedWriter]buf.Reader)
+	m.links = nil
 	m.mu.Unlock()
 
 	for w, r := range links {
 		common.Close(w.writer)
 		common.Interrupt(r)
+		if w.conn != nil {
+			_ = w.conn.Close()
+		}
 	}
 }

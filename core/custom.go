@@ -2,9 +2,12 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
+	"slices"
 	"strings"
 
+	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/app/router"
@@ -25,7 +28,6 @@ func hasPublicIPv6() bool {
 			continue
 		}
 		ip := ipNet.IP
-		// Check if it's IPv6, not loopback, not link-local, not private/ULA
 		if ip.To4() == nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsPrivate() {
 			return true
 		}
@@ -33,40 +35,60 @@ func hasPublicIPv6() bool {
 	return false
 }
 
-func hasOutboundWithTag(list []*core.OutboundHandlerConfig, tag string) bool {
-	for _, o := range list {
-		if o != nil && o.Tag == tag {
-			return true
+func routesSignature(routes []panel.Route) string {
+	var b strings.Builder
+	for _, r := range routes {
+		if r.Action == "dns" {
+			continue
 		}
+		val := ""
+		if r.ActionValue != nil {
+			val = *r.ActionValue
+		}
+		_, _ = fmt.Fprintf(&b, "%d\x00%s\x00%s\x00%s\x01", r.Id, r.Action, strings.Join(r.Match, "\x02"), val)
 	}
-	return false
+	return b.String()
+}
+
+type routeNodeGroup struct {
+	tags   []string
+	routes []panel.Route
 }
 
 func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, error) {
-	//dns
-	queryStrategy := "UseIPv4v6"
-	if !hasPublicIPv6() {
-		queryStrategy = "UseIPv4"
+	ipv6 := hasPublicIPv6()
+	queryStrategy := "UseIPv4"
+	if ipv6 {
+		queryStrategy = "UseIPv4v6"
 	}
-	coreDnsConfig := &coreConf.DNSConfig{
-		Servers: []*coreConf.NameServerConfig{
-			{
-				Address: &coreConf.Address{
-					Address: xnet.ParseAddress("localhost"),
-				},
-			},
-		},
-		QueryStrategy: queryStrategy,
-	}
-	//outbound
-	defaultoutbound, _ := buildDefaultOutbound()
-	coreOutboundConfig := append([]*core.OutboundHandlerConfig{}, defaultoutbound)
-	block, _ := buildBlockOutbound()
-	coreOutboundConfig = append(coreOutboundConfig, block)
-	dns, _ := buildDnsOutbound()
-	coreOutboundConfig = append(coreOutboundConfig, dns)
 
-	//route
+	globalDNSServers := make([]*coreConf.NameServerConfig, 0)
+	domainDNSServers := make([]*coreConf.NameServerConfig, 0)
+
+	defaultOutbound, err := buildDefaultOutbound(ipv6)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	blockOutbound, err := buildBlockOutbound()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dnsOutbound, err := buildDnsOutbound()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	coreOutboundConfig := []*core.OutboundHandlerConfig{
+		defaultOutbound,
+		blockOutbound,
+		dnsOutbound,
+	}
+	outboundJSONByTag := map[string]string{
+		"Default": "",
+		"block":   "",
+		"dns_out": "",
+	}
+
 	domainStrategy := "AsIs"
 	dnsRule, _ := json.Marshal(map[string]interface{}{
 		"port":        "53",
@@ -78,16 +100,25 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 		DomainStrategy: &domainStrategy,
 	}
 
+	seenDNS := make(map[string]struct{})
+	groups := make([]*routeNodeGroup, 0)
+	groupIndex := make(map[string]int)
+
 	for _, info := range infos {
-		if len(info.Common.Routes) == 0 {
+		if info == nil || info.Common == nil || len(info.Common.Routes) == 0 {
 			continue
 		}
+		var hasRouting bool
 		for _, route := range info.Common.Routes {
-			switch route.Action {
-			case "dns":
-				if route.ActionValue == nil {
+			if route.Action == "dns" {
+				if route.ActionValue == nil || strings.TrimSpace(*route.ActionValue) == "" {
 					continue
 				}
+				dnsKey := *route.ActionValue + "\x00" + strings.Join(route.Match, "\x01")
+				if _, dup := seenDNS[dnsKey]; dup {
+					continue
+				}
+				seenDNS[dnsKey] = struct{}{}
 				server := &coreConf.NameServerConfig{
 					Address: &coreConf.Address{
 						Address: xnet.ParseAddress(*route.ActionValue),
@@ -96,138 +127,143 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 				if len(route.Match) != 0 {
 					server.Domains = route.Match
 					server.SkipFallback = true
+					domainDNSServers = append(domainDNSServers, server)
+				} else {
+					globalDNSServers = append(globalDNSServers, server)
 				}
-				coreDnsConfig.Servers = append(coreDnsConfig.Servers, server)
+				continue
+			}
+			hasRouting = true
+		}
+		if !hasRouting {
+			continue
+		}
+
+		sig := routesSignature(info.Common.Routes)
+		if idx, ok := groupIndex[sig]; ok {
+			if !slices.Contains(groups[idx].tags, info.Tag) {
+				groups[idx].tags = append(groups[idx].tags, info.Tag)
+			}
+		} else {
+			groupIndex[sig] = len(groups)
+			groups = append(groups, &routeNodeGroup{
+				tags:   []string{info.Tag},
+				routes: info.Common.Routes,
+			})
+		}
+	}
+
+	// Only fall back to localhost DNS when no global DNS server was configured by the panel;
+	// otherwise localhost would shadow panel anti-pollution global DNS (action="dns", match=[]).
+	servers := make([]*coreConf.NameServerConfig, 0, 1+len(globalDNSServers)+len(domainDNSServers))
+	servers = append(servers, domainDNSServers...)
+	if len(globalDNSServers) > 0 {
+		servers = append(servers, globalDNSServers...)
+	} else {
+		servers = append(servers, &coreConf.NameServerConfig{
+			Address: &coreConf.Address{
+				Address: xnet.ParseAddress("localhost"),
+			},
+		})
+	}
+	coreDnsConfig := &coreConf.DNSConfig{
+		Servers:       servers,
+		QueryStrategy: queryStrategy,
+	}
+
+	// Emit router rules strictly in per-group ordered sequence so default_out never shadows block/route.
+	for _, group := range groups {
+		var inboundTagField interface{}
+		if len(group.tags) == 1 {
+			inboundTagField = group.tags[0]
+		} else {
+			inboundTagField = group.tags
+		}
+
+		for _, route := range group.routes {
+			var payload map[string]interface{}
+			switch route.Action {
+			case "dns":
+				continue
 			case "block":
-				rule := map[string]interface{}{
-					"inboundTag":  info.Tag,
+				payload = map[string]interface{}{
+					"inboundTag":  inboundTagField,
 					"domain":      route.Match,
 					"outboundTag": "block",
 				}
-				rawRule, err := json.Marshal(rule)
-				if err != nil {
-					continue
-				}
-				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
 			case "block_ip":
-				rule := map[string]interface{}{
-					"inboundTag":  info.Tag,
+				payload = map[string]interface{}{
+					"inboundTag":  inboundTagField,
 					"ip":          route.Match,
 					"outboundTag": "block",
 				}
-				rawRule, err := json.Marshal(rule)
-				if err != nil {
-					continue
-				}
-				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
 			case "block_port":
-				rule := map[string]interface{}{
-					"inboundTag":  info.Tag,
+				payload = map[string]interface{}{
+					"inboundTag":  inboundTagField,
 					"port":        strings.Join(route.Match, ","),
 					"outboundTag": "block",
 				}
-				rawRule, err := json.Marshal(rule)
-				if err != nil {
-					continue
-				}
-				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
 			case "protocol":
-				rule := map[string]interface{}{
-					"inboundTag":  info.Tag,
+				payload = map[string]interface{}{
+					"inboundTag":  inboundTagField,
 					"protocol":    route.Match,
 					"outboundTag": "block",
 				}
-				rawRule, err := json.Marshal(rule)
-				if err != nil {
-					continue
-				}
-				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
-			case "route":
+			case "route", "route_ip", "default_out":
 				if route.ActionValue == nil {
 					continue
 				}
+				rawOut := strings.TrimSpace(*route.ActionValue)
 				outbound := &coreConf.OutboundDetourConfig{}
-				err := json.Unmarshal([]byte(*route.ActionValue), outbound)
-				if err != nil {
+				if err := json.Unmarshal([]byte(rawOut), outbound); err != nil {
+					log.WithFields(log.Fields{"route_id": route.Id, "err": err}).Warn("Skip invalid custom outbound JSON")
 					continue
 				}
-				rule := map[string]interface{}{
-					"inboundTag":  info.Tag,
-					"domain":      route.Match,
-					"outboundTag": outbound.Tag,
+				if outbound.Tag == "" {
+					outbound.Tag = fmt.Sprintf("custom_out_%d", route.Id)
 				}
-				rawRule, err := json.Marshal(rule)
-				if err != nil {
-					continue
+				if existingRaw, exists := outboundJSONByTag[outbound.Tag]; exists && existingRaw != rawOut {
+					outbound.Tag = outbound.Tag + "#" + group.tags[0]
 				}
-				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
-				if hasOutboundWithTag(coreOutboundConfig, outbound.Tag) {
-					continue
+				if _, exists := outboundJSONByTag[outbound.Tag]; !exists {
+					builtOutbound, err := outbound.Build()
+					if err != nil {
+						log.WithFields(log.Fields{"route_id": route.Id, "tag": outbound.Tag, "err": err}).Warn("Skip invalid custom outbound build")
+						continue
+					}
+					outboundJSONByTag[outbound.Tag] = rawOut
+					coreOutboundConfig = append(coreOutboundConfig, builtOutbound)
 				}
-				custom_outbound, err := outbound.Build()
-				if err != nil {
-					continue
+
+				switch route.Action {
+				case "route":
+					payload = map[string]interface{}{
+						"inboundTag":  inboundTagField,
+						"domain":      route.Match,
+						"outboundTag": outbound.Tag,
+					}
+				case "route_ip":
+					payload = map[string]interface{}{
+						"inboundTag":  inboundTagField,
+						"ip":          route.Match,
+						"outboundTag": outbound.Tag,
+					}
+				case "default_out":
+					payload = map[string]interface{}{
+						"inboundTag":  inboundTagField,
+						"network":     "tcp,udp",
+						"outboundTag": outbound.Tag,
+					}
 				}
-				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
-			case "route_ip":
-				if route.ActionValue == nil {
-					continue
-				}
-				outbound := &coreConf.OutboundDetourConfig{}
-				err := json.Unmarshal([]byte(*route.ActionValue), outbound)
-				if err != nil {
-					continue
-				}
-				rule := map[string]interface{}{
-					"inboundTag":  info.Tag,
-					"ip":          route.Match,
-					"outboundTag": outbound.Tag,
-				}
-				rawRule, err := json.Marshal(rule)
-				if err != nil {
-					continue
-				}
-				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
-				if hasOutboundWithTag(coreOutboundConfig, outbound.Tag) {
-					continue
-				}
-				custom_outbound, err := outbound.Build()
-				if err != nil {
-					continue
-				}
-				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
-			case "default_out":
-				if route.ActionValue == nil {
-					continue
-				}
-				outbound := &coreConf.OutboundDetourConfig{}
-				err := json.Unmarshal([]byte(*route.ActionValue), outbound)
-				if err != nil {
-					continue
-				}
-				rule := map[string]interface{}{
-					"inboundTag":  info.Tag,
-					"network":     "tcp,udp",
-					"outboundTag": outbound.Tag,
-				}
-				rawRule, err := json.Marshal(rule)
-				if err != nil {
-					continue
-				}
-				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
-				if hasOutboundWithTag(coreOutboundConfig, outbound.Tag) {
-					continue
-				}
-				custom_outbound, err := outbound.Build()
-				if err != nil {
-					continue
-				}
-				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
 			default:
 				continue
 			}
+			if rawRule, err := json.Marshal(payload); err == nil {
+				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
+			}
 		}
 	}
+
 	DnsConfig, err := coreDnsConfig.Build()
 	if err != nil {
 		return nil, nil, nil, err

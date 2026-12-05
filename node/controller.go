@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
@@ -14,35 +16,38 @@ import (
 )
 
 type Controller struct {
+	mu                      sync.Mutex
 	server                  *core.V2Core
 	apiClient               *panel.Client
 	tag                     string
 	limiter                 *limiter.Limiter
 	userList                []panel.UserInfo
-	aliveMap                map[int]int
+	prevReportedUIDs        map[int]struct{}
 	conf                    *conf.NodeConfig
 	info                    *panel.NodeInfo
+	certHash                [32]byte
+	hasCertHash             bool
 	nodeInfoMonitorPeriodic *task.Task
 	userReportPeriodic      *task.Task
 	renewCertPeriodic       *task.Task
 }
 
-// NewController return a Node controller with default parameters.
+// NewController returns a Node controller with default parameters.
 func NewController(api *panel.Client, conf *conf.NodeConfig, info *panel.NodeInfo) *Controller {
-	controller := &Controller{
+	return &Controller{
 		apiClient: api,
 		info:      info,
 		conf:      conf,
 	}
-	return controller
 }
 
-// Start implement the Start() function of the service interface
+// Start implements starting this node controller and registering it in core.
 func (c *Controller) Start(x *core.V2Core) error {
-	// Init Core
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	c.server = x
 	var err error
-	// First fetch Node Info
 	node := c.info
 	if node == nil {
 		c.info, err = c.apiClient.GetNodeInfo(context.Background())
@@ -51,61 +56,186 @@ func (c *Controller) Start(x *core.V2Core) error {
 		}
 		node = c.info
 	}
-	// Update user
-	c.userList, err = c.apiClient.GetUserList(context.Background())
+
+	users, err := c.apiClient.GetUserList(context.Background())
 	if err != nil {
 		return fmt.Errorf("get user list error: %s", err)
 	}
-	if len(c.userList) == 0 {
-		return errors.New("add users error: not have any user")
+	if users == nil {
+		users = make([]panel.UserInfo, 0)
 	}
-	c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
+	c.userList = users
+
+	aliveMap, err := c.apiClient.GetUserAlive(context.Background())
 	if err != nil {
-		return fmt.Errorf("failed to get user alive list: %s", err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("failed to get user alive list: %s", err)
+		}
+		log.WithFields(log.Fields{"tag": node.Tag, "err": err}).Warn("Failed to fetch initial alive list, starting with empty map")
+		aliveMap = make(map[int]int)
 	}
 	c.tag = node.Tag
 
-	// add limiter
-	l := limiter.AddLimiter(c.info.Type, c.tag, c.userList, c.aliveMap)
-	c.limiter = l
+	c.limiter = limiter.AddLimiter(c.info.Type, c.tag, c.userList, aliveMap)
 	if node.Security == panel.Tls {
-		err = c.requestCert()
-		if err != nil {
+		if err = c.requestCertLocked(); err != nil {
+			limiter.DeleteLimiter(c.tag)
 			return fmt.Errorf("request cert error: %s", err)
 		}
 	}
-	// Add new tag
-	err = c.server.AddNode(c.tag, node)
-	if err != nil {
+
+	if err = c.server.AddNode(c.tag, node); err != nil {
+		limiter.DeleteLimiter(c.tag)
 		return fmt.Errorf("add new node error: %s", err)
 	}
-	added, err := c.server.AddUsers(&core.AddUsersParams{
-		Tag:      c.tag,
-		Users:    c.userList,
-		NodeInfo: node,
-	})
-	if err != nil {
-		return fmt.Errorf("add users error: %s", err)
+
+	if len(c.userList) > 0 {
+		added, err := c.server.AddUsers(&core.AddUsersParams{
+			Tag:      c.tag,
+			Users:    c.userList,
+			NodeInfo: node,
+		})
+		if err != nil {
+			_ = c.server.DelNode(c.tag)
+			limiter.DeleteLimiter(c.tag)
+			return fmt.Errorf("add users error: %s", err)
+		}
+		log.WithField("tag", c.tag).Infof("Added %d new users", added)
+	} else {
+		log.WithField("tag", c.tag).Info("Started node with 0 users")
 	}
-	log.WithField("tag", c.tag).Infof("Added %d new users", added)
+
 	c.info = node
 	c.startTasks(node)
 	return nil
 }
 
-// Close implement the Close() function of the service interface
-func (c *Controller) Close() error {
-	limiter.DeleteLimiter(c.tag)
+func needsRenewTask(node *panel.NodeInfo) bool {
+	if node == nil || node.Security != panel.Tls || node.Common == nil || node.Common.CertInfo == nil {
+		return false
+	}
+	switch node.Common.CertInfo.CertMode {
+	case "none", "", "file", "self", "remote":
+		return false
+	default:
+		return true
+	}
+}
+
+// reloadInboundLocked must be called with c.mu held. It hot-reloads only this node's inbound handler.
+func (c *Controller) reloadInboundLocked(newInfo *panel.NodeInfo) error {
+	if c.server == nil {
+		return errors.New("core not initialized")
+	}
+	oldInfo := c.info
+	c.info = newInfo
+
+	if newInfo.Security == panel.Tls {
+		if err := c.requestCertLocked(); err != nil {
+			c.info = oldInfo
+			return fmt.Errorf("request cert error: %w", err)
+		}
+	} else {
+		c.hasCertHash = false
+	}
+
+	if err := c.server.DelNode(c.tag); err != nil {
+		c.info = oldInfo
+		return fmt.Errorf("del old inbound error: %w", err)
+	}
+
+	var addErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+		addErr = c.server.AddNode(c.tag, newInfo)
+		if addErr == nil {
+			break
+		}
+	}
+	if addErr != nil {
+		c.info = oldInfo
+		return fmt.Errorf("add updated inbound error: %w", addErr)
+	}
+
+	if c.limiter != nil {
+		c.limiter.SetNodeType(newInfo.Type)
+	}
+	if len(c.userList) > 0 {
+		if _, err := c.server.AddUsers(&core.AddUsersParams{
+			Tag:      c.tag,
+			Users:    c.userList,
+			NodeInfo: newInfo,
+		}); err != nil {
+			c.info = oldInfo
+			return fmt.Errorf("re-add users error: %w", err)
+		}
+	}
+
 	if c.nodeInfoMonitorPeriodic != nil {
-		c.nodeInfoMonitorPeriodic.Close()
+		c.nodeInfoMonitorPeriodic.UpdateInterval(newInfo.PullInterval)
 	}
 	if c.userReportPeriodic != nil {
-		c.userReportPeriodic.Close()
+		c.userReportPeriodic.UpdateInterval(newInfo.PushInterval)
 	}
-	if c.renewCertPeriodic != nil {
+	if needsRenewTask(newInfo) {
+		if c.renewCertPeriodic == nil {
+			c.renewCertPeriodic = &task.Task{
+				Name:     "renewCertTask",
+				Interval: 24 * time.Hour,
+				Execute:  c.renewCertTask,
+				ReloadCh: c.server.ReloadCh,
+			}
+			_ = c.renewCertPeriodic.Start(true)
+		}
+	} else if c.renewCertPeriodic != nil {
 		c.renewCertPeriodic.Close()
+		c.renewCertPeriodic = nil
 	}
-	err := c.server.DelNode(c.tag)
+
+	log.WithField("tag", c.tag).Info("Hot-reloaded single node inbound")
+	return nil
+}
+
+// Close stops periodic tasks, flushes pending traffic, and removes the inbound handler.
+func (c *Controller) Close() error {
+	c.mu.Lock()
+	nodeMonitor := c.nodeInfoMonitorPeriodic
+	userReport := c.userReportPeriodic
+	renewCert := c.renewCertPeriodic
+	c.nodeInfoMonitorPeriodic = nil
+	c.userReportPeriodic = nil
+	c.renewCertPeriodic = nil
+	c.mu.Unlock()
+
+	if nodeMonitor != nil {
+		nodeMonitor.Close()
+	}
+	if userReport != nil {
+		userReport.Close()
+	}
+	if renewCert != nil {
+		renewCert.Close()
+	}
+
+	c.mu.Lock()
+	canFlush := c.server != nil && c.limiter != nil
+	tag := c.tag
+	srv := c.server
+	c.mu.Unlock()
+
+	if canFlush {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = c.flushTraffic(flushCtx)
+		cancel()
+	}
+
+	limiter.DeleteLimiter(tag)
+	if srv == nil {
+		return nil
+	}
+	err := srv.DelNode(tag)
 	if err != nil {
 		return fmt.Errorf("del node error: %s", err)
 	}

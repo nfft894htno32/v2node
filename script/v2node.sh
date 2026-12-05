@@ -107,7 +107,7 @@ before_show_menu() {
 }
 
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/wyx2685/v2node/master/script/install.sh)
+    bash <(curl -fsSL https://raw.githubusercontent.com/nfft894htno32/v2node/main/script/install.sh)
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -123,7 +123,7 @@ update() {
     else
         version=$2
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/wyx2685/v2node/master/script/install.sh) $version
+    bash <(curl -fsSL https://raw.githubusercontent.com/nfft894htno32/v2node/main/script/install.sh) $version
     if [[ $? == 0 ]]; then
         echo -e "${green}更新完成，已自动重启 v2node，请使用 v2node log 查看运行日志${plain}"
         exit
@@ -307,14 +307,15 @@ show_log() {
 }
 
 update_shell() {
-    wget -O /usr/bin/v2node -N --no-check-certificate https://raw.githubusercontent.com/wyx2685/v2node/master/script/v2node.sh
-    if [[ $? != 0 ]]; then
+    if curl -fsSL https://raw.githubusercontent.com/nfft894htno32/v2node/main/script/v2node.sh -o /usr/bin/v2node.tmp && [[ -s /usr/bin/v2node.tmp ]]; then
+        mv -f /usr/bin/v2node.tmp /usr/bin/v2node
+        chmod +x /usr/bin/v2node
+        echo -e "${green}升级脚本成功，请重新运行脚本${plain}" && exit 0
+    else
+        rm -f /usr/bin/v2node.tmp
         echo ""
         echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
         before_show_menu
-    else
-        chmod +x /usr/bin/v2node
-        echo -e "${green}升级脚本成功，请重新运行脚本${plain}" && exit 0
     fi
 }
 
@@ -424,6 +425,10 @@ generate_v2node_config() {
         local api_host="$1"
         local node_id="$2"
         local api_key="$3"
+        local api_host_esc="${api_host//\\/\\\\}"
+        api_host_esc="${api_host_esc//\"/\\\"}"
+        local api_key_esc="${api_key//\\/\\\\}"
+        api_key_esc="${api_key_esc//\"/\\\"}"
 
         mkdir -p /etc/v2node >/dev/null 2>&1
         cat > /etc/v2node/config.json <<EOF
@@ -435,14 +440,15 @@ generate_v2node_config() {
     },
     "Nodes": [
         {
-            "ApiHost": "${api_host}",
+            "ApiHost": "${api_host_esc}",
             "NodeID": ${node_id},
-            "ApiKey": "${api_key}",
+            "ApiKey": "${api_key_esc}",
             "Timeout": 15
         }
     ]
 }
 EOF
+        chmod 600 /etc/v2node/config.json
         echo -e "${green}V2node 配置文件生成完成,正在重新启动服务${plain}"
         if [[ x"${release}" == x"alpine" ]]; then
             service v2node restart
@@ -513,7 +519,7 @@ show_usage() {
 show_menu() {
     echo -e "
   ${green}v2node 后端管理脚本，${plain}${red}不适用于docker${plain}
---- https://github.com/wyx2685/v2node ---
+--- https://github.com/nfft894htno32/v2node ---
   ${green}0.${plain} 修改配置
 ————————————————
   ${green}1.${plain} 安装 v2node

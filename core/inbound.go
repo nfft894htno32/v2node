@@ -1,17 +1,21 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdnet "net"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/wyx2685/v2node/common/sysmem"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
@@ -25,12 +29,18 @@ type NetworkSettingsProxyProtocol struct {
 }
 
 func (v *V2Core) removeInbound(tag string) error {
+	if v.ihm == nil {
+		return errors.New("inbound manager not initialized")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return v.ihm.RemoveHandler(ctx, tag)
 }
 
 func (v *V2Core) addInbound(config *core.InboundHandlerConfig) error {
+	if v.ihm == nil {
+		return errors.New("inbound manager not initialized")
+	}
 	rawHandler, err := core.CreateObject(v.Server, config)
 	if err != nil {
 		return err
@@ -45,6 +55,337 @@ func (v *V2Core) addInbound(config *core.InboundHandlerConfig) error {
 		return err
 	}
 	return nil
+}
+
+func formatRealityDest(dest, serverPort string) string {
+	dest = strings.TrimSpace(dest)
+	serverPort = strings.TrimSpace(serverPort)
+	if _, _, err := stdnet.SplitHostPort(dest); err == nil {
+		return dest
+	}
+	if serverPort == "" {
+		serverPort = "443"
+	}
+	return stdnet.JoinHostPort(strings.Trim(dest, "[]"), serverPort)
+}
+
+func decodeBase64Flexible(raw string) ([]byte, error) {
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	var b strings.Builder
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "-----") {
+			continue
+		}
+		b.WriteString(line)
+	}
+	cleaned := strings.Join(strings.Fields(b.String()), "")
+	if cleaned == "" {
+		return nil, errors.New("empty ECH key payload")
+	}
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		if decoded, err := enc.DecodeString(cleaned); err == nil && len(decoded) > 0 {
+			return decoded, nil
+		}
+	}
+	return nil, errors.New("invalid base64 encoding for ECH server key")
+}
+
+func isValidXrayECHKeySetList(data []byte) bool {
+	if len(data) < 8 {
+		return false
+	}
+	off := 0
+	count := 0
+	for off < len(data) {
+		if off+2 > len(data) {
+			return false
+		}
+		skLen := int(binary.BigEndian.Uint16(data[off : off+2]))
+		off += 2
+		if skLen <= 0 || off+skLen+2 > len(data) {
+			return false
+		}
+		off += skLen
+		cfgLen := int(binary.BigEndian.Uint16(data[off : off+2]))
+		off += 2
+		if cfgLen < 4 || off+cfgLen > len(data) {
+			return false
+		}
+		cfg := data[off : off+cfgLen]
+		off += cfgLen
+		version := binary.BigEndian.Uint16(cfg[0:2])
+		bodyLen := int(binary.BigEndian.Uint16(cfg[2:4]))
+		if version != 0xfe0d || bodyLen+4 != cfgLen {
+			return false
+		}
+		count++
+	}
+	return off == len(data) && count > 0
+}
+
+func parseSingboxECHKeysToXray(data []byte) ([]byte, error) {
+	if len(data) < 10 {
+		return nil, errors.New("ECH key payload too short")
+	}
+	configsLen := int(binary.BigEndian.Uint16(data[0:2]))
+	if configsLen < 5 || 2+configsLen+2 > len(data) {
+		return nil, errors.New("invalid ECH configs length prefix")
+	}
+	configsBuf := data[2 : 2+configsLen]
+	cfgByID := make(map[uint8][]byte)
+	var allCfgs [][]byte
+	for cOff := 0; cOff < len(configsBuf); {
+		if cOff+4 > len(configsBuf) {
+			return nil, errors.New("truncated ECHConfig header")
+		}
+		version := binary.BigEndian.Uint16(configsBuf[cOff : cOff+2])
+		bodyLen := int(binary.BigEndian.Uint16(configsBuf[cOff+2 : cOff+4]))
+		totalLen := 4 + bodyLen
+		if cOff+totalLen > len(configsBuf) || bodyLen < 1 {
+			return nil, errors.New("truncated ECHConfig body")
+		}
+		cfg := configsBuf[cOff : cOff+totalLen]
+		cOff += totalLen
+		if version == 0xfe0d {
+			cfgByID[cfg[4]] = cfg
+			allCfgs = append(allCfgs, cfg)
+		}
+	}
+	if len(allCfgs) == 0 {
+		return nil, errors.New("no valid ECHConfig (0xfe0d) found")
+	}
+
+	off := 2 + configsLen
+	numKeys := int(binary.BigEndian.Uint16(data[off : off+2]))
+	off += 2
+	if numKeys <= 0 {
+		return nil, errors.New("num_keys must be > 0")
+	}
+
+	var out bytes.Buffer
+	for i := 0; i < numKeys; i++ {
+		if off+3 > len(data) {
+			return nil, errors.New("truncated ECH key entry")
+		}
+		configID := data[off]
+		off++
+		skLen := int(binary.BigEndian.Uint16(data[off : off+2]))
+		off += 2
+		if skLen <= 0 || off+skLen > len(data) {
+			return nil, errors.New("invalid ECH private key length")
+		}
+		sk := data[off : off+skLen]
+		off += skLen
+
+		cfg, ok := cfgByID[configID]
+		if !ok && len(allCfgs) == 1 && numKeys == 1 {
+			cfg = allCfgs[0]
+			ok = true
+		}
+		if !ok {
+			return nil, fmt.Errorf("missing matching ECHConfig for config_id %d", configID)
+		}
+
+		var lenBuf [2]byte
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(sk)))
+		out.Write(lenBuf[:])
+		out.Write(sk)
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(cfg)))
+		out.Write(lenBuf[:])
+		out.Write(cfg)
+	}
+	if off != len(data) {
+		return nil, errors.New("unexpected trailing bytes in ECH key payload")
+	}
+	return out.Bytes(), nil
+}
+
+// normalizeECHServerKeys accepts either Xray's native ECHKeySetList base64
+// or Sing-box / v2board MarshalECHKeys base64/PEM and outputs Xray ECHKeySetList base64.
+func normalizeECHServerKeys(raw string) (string, error) {
+	decoded, err := decodeBase64Flexible(raw)
+	if err != nil {
+		return "", err
+	}
+	if isValidXrayECHKeySetList(decoded) {
+		return base64.StdEncoding.EncodeToString(decoded), nil
+	}
+	converted, err := parseSingboxECHKeysToXray(decoded)
+	if err != nil {
+		return "", fmt.Errorf("unsupported ECH server key format: %w", err)
+	}
+	if !isValidXrayECHKeySetList(converted) {
+		return "", errors.New("converted ECH server key failed structural validation")
+	}
+	return base64.StdEncoding.EncodeToString(converted), nil
+}
+
+func isInvalidRangeJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		s = strings.TrimSpace(s)
+		return s == "" || s == "0-0" || s == "-1"
+	}
+	return false
+}
+
+func sanitizeSplitHTTPRanges(m map[string]json.RawMessage) {
+	rangeKeys := []string{
+		"xPaddingBytes",
+		"uplinkChunkSize",
+		"scMaxEachPostBytes",
+		"scMinPostsIntervalMs",
+		"scStreamUpServerSecs",
+		"sessionIDLength",
+	}
+	for _, k := range rangeKeys {
+		if v, ok := m[k]; ok && isInvalidRangeJSON(v) {
+			delete(m, k)
+		}
+	}
+	if xmuxRaw, ok := m["xmux"]; ok {
+		trimmed := bytes.TrimSpace(xmuxRaw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			delete(m, "xmux")
+			return
+		}
+		var xmuxMap map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &xmuxMap); err == nil && xmuxMap != nil {
+			for _, k := range []string{
+				"maxConcurrency",
+				"maxConnections",
+				"cMaxReuseTimes",
+				"hMaxRequestTimes",
+				"hMaxReusableSecs",
+			} {
+				if v, exists := xmuxMap[k]; exists && isInvalidRangeJSON(v) {
+					delete(xmuxMap, k)
+				}
+			}
+			if encoded, err := json.Marshal(xmuxMap); err == nil {
+				m["xmux"] = encoded
+			}
+		}
+	}
+}
+
+func unmarshalSplitHTTPSettings(raw json.RawMessage) (*coreConf.SplitHTTPConfig, error) {
+	var topMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &topMap); err != nil {
+		return nil, fmt.Errorf("unmarshal xhttp settings error: %s", err)
+	}
+	if topMap == nil {
+		return &coreConf.SplitHTTPConfig{}, nil
+	}
+
+	delete(topMap, "downloadSettings")
+	if extraRaw, ok := topMap["extra"]; ok {
+		delete(topMap, "extra")
+		trimmedExtra := bytes.TrimSpace(extraRaw)
+		if len(trimmedExtra) > 0 && !bytes.Equal(trimmedExtra, []byte("null")) {
+			var extraMap map[string]json.RawMessage
+			if err := json.Unmarshal(trimmedExtra, &extraMap); err == nil && extraMap != nil {
+				delete(extraMap, "downloadSettings")
+				delete(extraMap, "extra")
+				if val, hasOld := extraMap["sessionPlacement"]; hasOld {
+					if _, hasNew := extraMap["sessionIDPlacement"]; !hasNew {
+						extraMap["sessionIDPlacement"] = val
+					}
+					delete(extraMap, "sessionPlacement")
+				}
+				if val, hasOld := extraMap["sessionKey"]; hasOld {
+					if _, hasNew := extraMap["sessionIDKey"]; !hasNew {
+						extraMap["sessionIDKey"] = val
+					}
+					delete(extraMap, "sessionKey")
+				}
+				// Merge extra into topMap so top-level fields not overridden in extra stay intact
+				// and Xray's `c = &extra` never clobbers the remaining 21 SplitHTTP fields.
+				for k, v := range extraMap {
+					topMap[k] = v
+				}
+			}
+		}
+	}
+	sanitizeSplitHTTPRanges(topMap)
+
+	mergedRaw, err := json.Marshal(topMap)
+	if err != nil {
+		return nil, fmt.Errorf("marshal normalized xhttp settings error: %s", err)
+	}
+	cfg := &coreConf.SplitHTTPConfig{}
+	if err := json.Unmarshal(mergedRaw, cfg); err != nil {
+		return nil, fmt.Errorf("unmarshal xhttp settings error: %s", err)
+	}
+	cfg.Extra = nil
+	return cfg, nil
+}
+
+func applyStreamNetwork(network string, rawSettings json.RawMessage) (*coreConf.StreamConfig, error) {
+	norm := strings.ToLower(strings.TrimSpace(network))
+	if norm == "" {
+		norm = "tcp"
+	}
+	if len(rawSettings) == 0 {
+		t := coreConf.TransportProtocol(norm)
+		return &coreConf.StreamConfig{Network: &t}, nil
+	}
+
+	if norm == "http" {
+		var probe struct {
+			Header json.RawMessage `json:"header"`
+		}
+		if err := json.Unmarshal(rawSettings, &probe); err == nil && len(bytes.TrimSpace(probe.Header)) > 0 && !bytes.Equal(bytes.TrimSpace(probe.Header), []byte("null")) {
+			norm = "tcp"
+		} else {
+			return nil, errors.New("legacy h2/http transport was removed in xray-core; use xhttp (splithttp) or tcp http obfuscation")
+		}
+	}
+
+	t := coreConf.TransportProtocol(norm)
+	sc := &coreConf.StreamConfig{Network: &t}
+	switch norm {
+	case "tcp", "raw":
+		if err := json.Unmarshal(rawSettings, &sc.TCPSettings); err != nil {
+			return nil, fmt.Errorf("unmarshal tcp settings error: %s", err)
+		}
+	case "ws", "websocket":
+		if err := json.Unmarshal(rawSettings, &sc.WSSettings); err != nil {
+			return nil, fmt.Errorf("unmarshal ws settings error: %s", err)
+		}
+	case "grpc":
+		if err := json.Unmarshal(rawSettings, &sc.GRPCSettings); err != nil {
+			return nil, fmt.Errorf("unmarshal grpc settings error: %s", err)
+		}
+	case "kcp", "mkcp":
+		if err := json.Unmarshal(rawSettings, &sc.KCPSettings); err != nil {
+			return nil, fmt.Errorf("unmarshal kcp settings error: %s", err)
+		}
+	case "httpupgrade":
+		if err := json.Unmarshal(rawSettings, &sc.HTTPUPGRADESettings); err != nil {
+			return nil, fmt.Errorf("unmarshal httpupgrade settings error: %s", err)
+		}
+	case "splithttp", "xhttp":
+		cfg, err := unmarshalSplitHTTPSettings(rawSettings)
+		if err != nil {
+			return nil, err
+		}
+		sc.SplitHTTPSettings = cfg
+	default:
+		return nil, fmt.Errorf("the network type %q is not valid", network)
+	}
+	return sc, nil
 }
 
 // BuildInbound build Inbound config for different protocol
@@ -85,13 +426,15 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 				in.StreamSetting = &coreConf.StreamConfig{
 					Network: &t,
 					SocketSettings: &coreConf.SocketConfig{
-						AcceptProxyProtocol: n.AcceptProxyProtocol,
+						AcceptProxyProtocol: true,
 					},
 				}
-			} else {
+			} else if in.StreamSetting.SocketSettings == nil {
 				in.StreamSetting.SocketSettings = &coreConf.SocketConfig{
-					AcceptProxyProtocol: n.AcceptProxyProtocol,
+					AcceptProxyProtocol: true,
 				}
+			} else {
+				in.StreamSetting.SocketSettings.AcceptProxyProtocol = true
 			}
 		}
 	}
@@ -117,10 +460,11 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 	// Set Listen IP address
 	ipAddress := net.ParseAddress(nodeInfo.Common.ListenIP)
 	in.ListenOn = &coreConf.Address{Address: ipAddress}
-	// Set SniffingConfig
+	// Set SniffingConfig (RouteOnly avoids altering target IP unless DNS/FakeDNS requires it)
 	sniffingConfig := &coreConf.SniffingConfig{
 		Enabled:      true,
 		DestOverride: coreConf.StringList{"http", "tls", "quic"},
+		RouteOnly:    true,
 	}
 	in.SniffingConfig = sniffingConfig
 
@@ -141,16 +485,28 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 			in.StreamSetting.TLSSettings = &coreConf.TLSConfig{
 				Certs: []*coreConf.TLSCertConfig{
 					{
-						CertFile:     nodeInfo.Common.CertInfo.CertFile,
-						KeyFile:      nodeInfo.Common.CertInfo.KeyFile,
-						OcspStapling: 3600,
+						CertFile:       nodeInfo.Common.CertInfo.CertFile,
+						KeyFile:        nodeInfo.Common.CertInfo.KeyFile,
+						OneTimeLoading: true,
+						OcspStapling:   0,
 					},
 				},
 				RejectUnknownSNI: nodeInfo.Common.CertInfo.RejectUnknownSni,
 			}
-			if nodeInfo.Type == "hysteria2" || nodeInfo.Type == "tuic" {
-				alpnList := &coreConf.StringList{"h3"}
-				in.StreamSetting.TLSSettings.ALPN = alpnList
+			ts := &nodeInfo.Common.TlsSettings
+			if len(ts.Alpn) > 0 {
+				alpnList := coreConf.StringList(ts.Alpn)
+				in.StreamSetting.TLSSettings.ALPN = &alpnList
+			} else if nodeInfo.Type == "hysteria2" || nodeInfo.Type == "tuic" {
+				alpnList := coreConf.StringList{"h3"}
+				in.StreamSetting.TLSSettings.ALPN = &alpnList
+			}
+			if ts.EchKey != "" && !strings.EqualFold(strings.TrimSpace(ts.Ech), "cloudflare") {
+				normalizedECH, err := normalizeECHServerKeys(ts.EchKey)
+				if err != nil {
+					return nil, fmt.Errorf("invalid ech_key: %w", err)
+				}
+				in.StreamSetting.TLSSettings.ECHServerKeys = normalizedECH
 			}
 		}
 	case panel.Reality:
@@ -165,11 +521,8 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 		if dest == "" {
 			dest = v.TlsSettings.PrimaryServerName()
 		}
-		xver := v.TlsSettings.Xver
-		d, err := json.Marshal(fmt.Sprintf(
-			"%s:%s",
-			dest,
-			v.TlsSettings.ServerPort))
+		xver := uint64(v.TlsSettings.Xver)
+		d, err := json.Marshal(formatRealityDest(dest, string(v.TlsSettings.ServerPort)))
 		if err != nil {
 			return nil, fmt.Errorf("marshal reality dest error: %s", err)
 		}
@@ -179,7 +532,7 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 			Show:         false,
 			ServerNames:  serverNames,
 			PrivateKey:   v.TlsSettings.PrivateKey,
-			MinClientVer: "0.0.1",
+			MinClientVer: "0.0.0",
 			ShortIds:     shortIds,
 			Mldsa65Seed:  v.TlsSettings.Mldsa65Seed,
 		}
@@ -193,24 +546,35 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 func buildVLess(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig) error {
 	v := nodeInfo.Common
 	inbound.Protocol = "vless"
-	var err error
 	decryption := "none"
-	if nodeInfo.Common.Encryption != "" {
-		switch nodeInfo.Common.Encryption {
+	if v.Encryption != "" && !strings.EqualFold(v.Encryption, "none") {
+		switch v.Encryption {
 		case "mlkem768x25519plus":
-			encSettings := nodeInfo.Common.EncryptionSettings
+			encSettings := v.EncryptionSettings
+			mode := strings.TrimSpace(encSettings.Mode)
+			if mode == "" {
+				mode = "native"
+			}
+			ticket := strings.TrimSpace(encSettings.Ticket)
+			if ticket == "" {
+				ticket = "600s"
+			}
+			privKey := strings.TrimSpace(encSettings.PrivateKey)
+			if privKey == "" {
+				return errors.New("vless mlkem768x25519plus missing encryption_settings.private_key")
+			}
 			parts := []string{
 				"mlkem768x25519plus",
-				encSettings.Mode,
-				encSettings.Ticket,
+				mode,
+				ticket,
 			}
 			if encSettings.ServerPadding != "" {
 				parts = append(parts, encSettings.ServerPadding)
 			}
-			parts = append(parts, encSettings.PrivateKey)
+			parts = append(parts, privKey)
 			decryption = strings.Join(parts, ".")
 		default:
-			return fmt.Errorf("vless decryption method %s is not support", nodeInfo.Common.Encryption)
+			return fmt.Errorf("vless decryption method %s is not support", v.Encryption)
 		}
 	}
 	s, err := json.Marshal(&coreConf.VLessInboundConfig{
@@ -220,87 +584,33 @@ func buildVLess(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig)
 		return fmt.Errorf("marshal vless config error: %s", err)
 	}
 	inbound.Settings = (*json.RawMessage)(&s)
-	if len(v.NetworkSettings) == 0 {
+	if len(v.NetworkSettings) == 0 && (v.Network == "" || v.Network == "tcp") {
 		return nil
 	}
-	t := coreConf.TransportProtocol(v.Network)
-	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
-	switch v.Network {
-	case "tcp":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.TCPSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal tcp settings error: %s", err)
-		}
-	case "ws":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.WSSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal ws settings error: %s", err)
-		}
-	case "grpc":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.GRPCSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal grpc settings error: %s", err)
-		}
-	case "httpupgrade":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.HTTPUPGRADESettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal httpupgrade settings error: %s", err)
-		}
-	case "splithttp", "xhttp":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.SplitHTTPSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal xhttp settings error: %s", err)
-		}
-	default:
-		return errors.New("the network type is not vail")
+	sc, err := applyStreamNetwork(v.Network, v.NetworkSettings)
+	if err != nil {
+		return err
 	}
+	inbound.StreamSetting = sc
 	return nil
 }
 
 func buildVMess(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig) error {
 	v := nodeInfo.Common
-	// Set vmess
 	inbound.Protocol = "vmess"
-	var err error
 	s, err := json.Marshal(&coreConf.VMessInboundConfig{})
 	if err != nil {
 		return fmt.Errorf("marshal vmess settings error: %s", err)
 	}
 	inbound.Settings = (*json.RawMessage)(&s)
-	if len(v.NetworkSettings) == 0 {
+	if len(v.NetworkSettings) == 0 && (v.Network == "" || v.Network == "tcp") {
 		return nil
 	}
-	t := coreConf.TransportProtocol(v.Network)
-	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
-	switch v.Network {
-	case "tcp":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.TCPSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal tcp settings error: %s", err)
-		}
-	case "ws":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.WSSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal ws settings error: %s", err)
-		}
-	case "grpc":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.GRPCSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal grpc settings error: %s", err)
-		}
-	case "httpupgrade":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.HTTPUPGRADESettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal httpupgrade settings error: %s", err)
-		}
-	case "splithttp", "xhttp":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.SplitHTTPSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal xhttp settings error: %s", err)
-		}
-	default:
-		return errors.New("the network type is not vail")
+	sc, err := applyStreamNetwork(v.Network, v.NetworkSettings)
+	if err != nil {
+		return err
 	}
+	inbound.StreamSetting = sc
 	return nil
 }
 
@@ -312,34 +622,11 @@ func buildTrojan(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig
 		return fmt.Errorf("marshal trojan settings error: %s", err)
 	}
 	inbound.Settings = (*json.RawMessage)(&s)
-	network := v.Network
-	if network == "" {
-		network = "tcp"
+	sc, err := applyStreamNetwork(v.Network, v.NetworkSettings)
+	if err != nil {
+		return err
 	}
-	t := coreConf.TransportProtocol(network)
-	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
-	if len(v.NetworkSettings) == 0 {
-		return nil
-	}
-	switch network {
-	case "tcp":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.TCPSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal tcp settings error: %s", err)
-		}
-	case "ws":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.WSSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal ws settings error: %s", err)
-		}
-	case "grpc":
-		err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.GRPCSettings)
-		if err != nil {
-			return fmt.Errorf("unmarshal grpc settings error: %s", err)
-		}
-	default:
-		return errors.New("the network type is not vail")
-	}
+	inbound.StreamSetting = sc
 	return nil
 }
 
@@ -347,6 +634,7 @@ type ShadowsocksHTTPNetworkSettings struct {
 	AcceptProxyProtocol bool   `json:"acceptProxyProtocol"`
 	Path                string `json:"path"`
 	Host                string `json:"Host"`
+	HostLower           string `json:"host"`
 }
 
 func buildShadowsocks(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig) error {
@@ -385,20 +673,24 @@ func buildShadowsocks(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourC
 		if err != nil {
 			return fmt.Errorf("unmarshal shadowsocks settings error: %s", err)
 		}
+		ssHost := shttp.Host
+		if ssHost == "" {
+			ssHost = shttp.HostLower
+		}
 		// HTTP obfuscation requires TCP only (PROXY protocol can work with UDP)
-		if shttp.Path != "" || shttp.Host != "" {
+		if shttp.Path != "" || ssHost != "" {
 			// Restrict protocol-level network list to TCP only for HTTP obfuscation
 			settings.NetworkList = &coreConf.NetworkList{"tcp"}
 		}
 
 		// Set StreamSetting for TCP features (PROXY protocol and/or HTTP obfuscation)
-		if shttp.AcceptProxyProtocol || shttp.Path != "" || shttp.Host != "" {
+		if shttp.AcceptProxyProtocol || shttp.Path != "" || ssHost != "" {
 			t := coreConf.TransportProtocol("tcp")
 			inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
 			inbound.StreamSetting.TCPSettings = &coreConf.TCPConfig{}
 			inbound.StreamSetting.TCPSettings.AcceptProxyProtocol = shttp.AcceptProxyProtocol
 			// Set HTTP header settings if path or host is configured
-			if shttp.Path != "" || shttp.Host != "" {
+			if shttp.Path != "" || ssHost != "" {
 				httpHeader := map[string]interface{}{
 					"type":    "http",
 					"request": map[string]interface{}{},
@@ -410,9 +702,9 @@ func buildShadowsocks(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourC
 					path = "/"
 				}
 				request["path"] = []string{path}
-				if shttp.Host != "" {
+				if ssHost != "" {
 					request["headers"] = map[string]interface{}{
-						"Host": []string{shttp.Host},
+						"Host": []string{ssHost},
 					}
 				}
 				headerJSON, err := json.Marshal(httpHeader)
@@ -448,13 +740,30 @@ func buildHysteria2(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourCon
 	finalmask := &coreConf.FinalMask{}
 	if !s.Ignore_Client_Bandwidth && (s.UpMbps > 0 || s.DownMbps > 0) {
 		finalmask.QuicParams = &coreConf.QuicParamsConfig{
-			Congestion: "force-brutal",
+			Congestion: "brutal",
 			BrutalUp:   up,
 			BrutalDown: down,
 		}
 	}
+	if mem := sysmem.TotalBytes(); mem > 0 && mem <= 384<<20 {
+		if finalmask.QuicParams == nil {
+			finalmask.QuicParams = &coreConf.QuicParamsConfig{}
+		}
+		finalmask.QuicParams.InitStreamReceiveWindow = 512 * 1024
+		finalmask.QuicParams.MaxStreamReceiveWindow = 2 * 1024 * 1024
+		finalmask.QuicParams.InitConnectionReceiveWindow = 1536 * 1024
+		finalmask.QuicParams.MaxConnectionReceiveWindow = 6 * 1024 * 1024
+	}
 	if s.Obfs != "" && s.ObfsPassword != "" {
-		rawobfsJSON := json.RawMessage(fmt.Sprintf(`{"password":"%s"}`, s.ObfsPassword))
+		obfsPayload, err := json.Marshal(struct {
+			Password string `json:"password"`
+		}{
+			Password: s.ObfsPassword,
+		})
+		if err != nil {
+			return fmt.Errorf("marshal hysteria2 obfs password error: %s", err)
+		}
+		rawobfsJSON := json.RawMessage(obfsPayload)
 		finalmask.Udp = []conf.Mask{
 			{
 				Type:     s.Obfs,
@@ -495,39 +804,11 @@ func buildAnyTLS(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig
 	settings := &coreConf.AnyTLSServerConfig{
 		PaddingScheme: v.PaddingScheme,
 	}
-	t := coreConf.TransportProtocol(v.Network)
-	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
-	if len(v.NetworkSettings) != 0 {
-		switch v.Network {
-		case "tcp":
-			err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.TCPSettings)
-			if err != nil {
-				return fmt.Errorf("unmarshal tcp settings error: %s", err)
-			}
-		case "ws":
-			err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.WSSettings)
-			if err != nil {
-				return fmt.Errorf("unmarshal ws settings error: %s", err)
-			}
-		case "grpc":
-			err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.GRPCSettings)
-			if err != nil {
-				return fmt.Errorf("unmarshal grpc settings error: %s", err)
-			}
-		case "httpupgrade":
-			err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.HTTPUPGRADESettings)
-			if err != nil {
-				return fmt.Errorf("unmarshal httpupgrade settings error: %s", err)
-			}
-		case "splithttp", "xhttp":
-			err := json.Unmarshal(v.NetworkSettings, &inbound.StreamSetting.SplitHTTPSettings)
-			if err != nil {
-				return fmt.Errorf("unmarshal xhttp settings error: %s", err)
-			}
-		default:
-			return errors.New("the network type is not vail")
-		}
+	sc, err := applyStreamNetwork(v.Network, v.NetworkSettings)
+	if err != nil {
+		return err
 	}
+	inbound.StreamSetting = sc
 	sets, err := json.Marshal(settings)
 	inbound.Settings = (*json.RawMessage)(&sets)
 	if err != nil {

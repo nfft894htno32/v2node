@@ -1,10 +1,12 @@
 package core
 
 import (
+	"fmt"
 	"sync"
 
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
+	"github.com/wyx2685/v2node/common/sysmem"
 	"github.com/wyx2685/v2node/conf"
 	"github.com/wyx2685/v2node/core/app/dispatcher"
 	_ "github.com/wyx2685/v2node/core/distro/all"
@@ -30,31 +32,49 @@ type V2Core struct {
 	ReloadCh   chan struct{}
 	access     sync.Mutex
 	Server     *core.Instance
-	users      *UserMap
 	ihm        inbound.Manager
 	ohm        outbound.Manager
 	dispatcher *dispatcher.DefaultDispatcher
 }
 
-type UserMap struct {
-	uidMap  map[string]int
-	mapLock sync.RWMutex
+func New(config *conf.Conf) *V2Core {
+	return &V2Core{
+		Config: config,
+	}
 }
 
-func New(config *conf.Conf) *V2Core {
-	core := &V2Core{
-		Config: config,
-		users: &UserMap{
-			uidMap: make(map[string]int),
-		},
+func effectiveBufferSizeKiB(c *conf.Conf) int32 {
+	if c != nil && c.BufferSize != nil {
+		if *c.BufferSize <= 0 {
+			return -1
+		}
+		return *c.BufferSize
 	}
-	return core
+	mem := sysmem.TotalBytes()
+	switch {
+	case mem > 0 && mem <= 384<<20:
+		return 16
+	case mem > 0 && mem <= 768<<20:
+		return 32
+	default:
+		return 64
+	}
+}
+
+// ValidateCoreConfig builds and verifies DNS/Outbound/Route configs without binding sockets.
+func ValidateCoreConfig(c *conf.Conf, infos []*panel.NodeInfo) error {
+	_, _, _, err := GetCustomConfig(infos)
+	return err
 }
 
 func (v *V2Core) Start(infos []*panel.NodeInfo) error {
 	v.access.Lock()
 	defer v.access.Unlock()
-	v.Server = getCore(v.Config, infos)
+	srv, err := getCore(v.Config, infos)
+	if err != nil {
+		return err
+	}
+	v.Server = srv
 	if err := v.Server.Start(); err != nil {
 		return err
 	}
@@ -71,14 +91,15 @@ func (v *V2Core) Close() error {
 	v.ihm = nil
 	v.ohm = nil
 	v.dispatcher = nil
-	err := v.Server.Close()
-	if err != nil {
-		return err
+	if v.Server == nil {
+		return nil
 	}
-	return nil
+	err := v.Server.Close()
+	v.Server = nil
+	return err
 }
 
-func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
+func getCore(c *conf.Conf, infos []*panel.NodeInfo) (*core.Instance, error) {
 	// Log Config
 	coreLogConfig := &coreConf.LogConfig{
 		LogLevel:  c.LogConfig.Level,
@@ -88,20 +109,21 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 	// Custom config
 	dnsConfig, outBoundConfig, routeConfig, err := GetCustomConfig(infos)
 	if err != nil {
-		log.WithField("err", err).Panic("failed to build custom config")
+		return nil, fmt.Errorf("failed to build custom config: %w", err)
 	}
 	// Inbound config
 	var inBoundConfig []*core.InboundHandlerConfig
 
-	// Policy config
+	// Policy config (BufferSize tuned per system RAM; Handshake 8s resists slow probing & covers PQ handshakes)
+	bufSizeKiB := effectiveBufferSizeKiB(c)
 	levelPolicyConfig := &coreConf.Policy{
-		StatsUserUplink:   true,
-		StatsUserDownlink: true,
-		Handshake:         proto.Uint32(4),
+		StatsUserUplink:   false,
+		StatsUserDownlink: false,
+		Handshake:         proto.Uint32(8),
 		ConnectionIdle:    proto.Uint32(120),
 		UplinkOnly:        proto.Uint32(2),
 		DownlinkOnly:      proto.Uint32(4),
-		BufferSize:        proto.Int32(128),
+		BufferSize:        proto.Int32(bufSizeKiB),
 	}
 	corePolicyConfig := &coreConf.PolicyConfig{}
 	corePolicyConfig.Levels = map[uint32]*coreConf.Policy{0: levelPolicyConfig}
@@ -123,8 +145,8 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 	}
 	server, err := core.New(config)
 	if err != nil {
-		log.WithField("err", err).Panic("failed to create instance")
+		return nil, fmt.Errorf("failed to create instance: %w", err)
 	}
-	log.Info("Xray Core Version: ", core.Version())
-	return server
+	log.Infof("Xray Core Version: %s (pipe buffer: %d KiB)", core.Version(), bufSizeKiB)
+	return server, nil
 }

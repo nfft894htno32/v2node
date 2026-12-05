@@ -93,9 +93,12 @@ func (r *cachedReader) Interrupt() {
 		r.cache = buf.ReleaseMulti(r.cache)
 	}
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
-		p.Interrupt()
-	}
+	common.Interrupt(r.reader)
+}
+
+func (r *cachedReader) Close() error {
+	r.Interrupt()
+	return common.Close(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
@@ -146,8 +149,69 @@ func (*DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
 
+func (d *DefaultDispatcher) pipeOptions() []pipe.Option {
+	if d.policy != nil {
+		bp := d.policy.ForLevel(0).Buffer
+		if bp.PerConnection >= 0 {
+			return []pipe.Option{pipe.WithSizeLimit(bp.PerConnection)}
+		}
+		return []pipe.Option{pipe.WithoutSizeLimit()}
+	}
+	return nil
+}
+
+func extractSourceIP(sessionInbound *session.Inbound) string {
+	if sessionInbound == nil || sessionInbound.Source.Address == nil {
+		return ""
+	}
+	if sessionInbound.Source.Address.Family().IsIP() {
+		return sessionInbound.Source.Address.IP().String()
+	}
+	return sessionInbound.Source.Address.String()
+}
+
+func (d *DefaultDispatcher) getOrCreateLinkManager(email string, mw *ManagedWriter, reader buf.Reader) *LinkManager {
+	for attempt := 0; attempt < 2; attempt++ {
+		var lm *LinkManager
+		if existing, ok := d.LinkManagers.Load(email); ok {
+			lm = existing.(*LinkManager)
+		} else {
+			created := NewLinkManager()
+			actual, _ := d.LinkManagers.LoadOrStore(email, created)
+			lm = actual.(*LinkManager)
+		}
+		mw.manager = lm
+		if lm.AddLink(mw, reader) {
+			return lm
+		}
+		// Previous LinkManager was concurrently closed by DelUsers; swap in a fresh one.
+		fresh := NewLinkManager()
+		if attempt == 0 {
+			d.LinkManagers.CompareAndSwap(email, lm, fresh)
+		} else {
+			d.LinkManagers.Store(email, fresh)
+		}
+	}
+	lm := NewLinkManager()
+	mw.manager = lm
+	lm.AddLink(mw, reader)
+	return lm
+}
+
+func (d *DefaultDispatcher) getOrCreateTrafficCounter(tag string) *counter.TrafficCounter {
+	if c, ok := d.Counter.Load(tag); ok {
+		return c.(*counter.TrafficCounter)
+	}
+	created := counter.NewTrafficCounter()
+	actual, _ := d.Counter.LoadOrStore(tag, created)
+	return actual.(*counter.TrafficCounter)
+}
+
 func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link, *limiter.Limiter, error) {
-	opt := pipe.OptionsFromContext(ctx)
+	opt := d.pipeOptions()
+	if len(opt) == 0 {
+		opt = pipe.OptionsFromContext(ctx)
+	}
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
@@ -180,52 +244,42 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			return nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
-			sessionInbound.Source.Address.IP().String(),
-			sessionInbound.Source.Network == net.Network_TCP)
+		uid, speedLimiter, reject := limit.CheckLimit(
+			user.Email,
+			extractSourceIP(sessionInbound),
+			sessionInbound.Source.Network == net.Network_TCP,
+		)
 		if reject {
 			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
+			if uid == 0 && sessionInbound.Conn != nil {
+				_ = sessionInbound.Conn.Close()
+			}
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		var lm *LinkManager
-		if lmloaded, ok := d.LinkManagers.Load(user.Email); !ok {
-			lm = &LinkManager{
-				links: make(map[*ManagedWriter]buf.Reader),
-			}
-			d.LinkManagers.Store(user.Email, lm)
-		} else {
-			lm = lmloaded.(*LinkManager)
-		}
 		managedWriter := &ManagedWriter{
-			writer:  uplinkWriter,
-			manager: lm,
+			writer: uplinkWriter,
+			conn:   sessionInbound.Conn,
 		}
-		lm.AddLink(managedWriter, outboundLink.Reader)
+		d.getOrCreateLinkManager(user.Email, managedWriter, outboundLink.Reader)
 		inboundLink.Writer = managedWriter
-		if w != nil {
+		if speedLimiter != nil {
 			sessionInbound.CanSpliceCopy = 3
-			inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, w)
-			outboundLink.Writer = rate.NewRateLimitWriter(outboundLink.Writer, w)
+			inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, speedLimiter.Up)
+			outboundLink.Writer = rate.NewRateLimitWriter(outboundLink.Writer, speedLimiter.Down)
 		}
-		var t *counter.TrafficCounter
-		if c, ok := d.Counter.Load(sessionInbound.Tag); !ok {
-			t = counter.NewTrafficCounter()
-			d.Counter.Store(sessionInbound.Tag, t)
-		} else {
-			t = c.(*counter.TrafficCounter)
-		}
-
-		ts := t.GetCounter(user.Email)
-		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter}
-		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
+		t := d.getOrCreateTrafficCounter(sessionInbound.Tag)
+		ts := t.GetCounterWithUID(user.Email, uid)
+		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter, Window: &ts.WindowTraffic}
+		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter, Window: &ts.WindowTraffic}
 		inboundLink.Writer = &dispatcher.SizeStatWriter{
 			Counter: upcounter,
 			Writer:  inboundLink.Writer,
 		}
+		// Keep *dispatcher.SizeStatWriter outermost so unthrottled Vision splice() still penetrates.
 		outboundLink.Writer = &dispatcher.SizeStatWriter{
 			Counter: downcounter,
 			Writer:  outboundLink.Writer,
@@ -355,6 +409,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 
 	var limit *limiter.Limiter
 	var err error
+	sniffingRequest := content.SniffingRequest
 	if user != nil && len(user.Email) > 0 {
 		limit, err = limiter.GetLimiter(sessionInbound.Tag)
 		if err != nil {
@@ -364,62 +419,69 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			return errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
-			sessionInbound.Source.Address.IP().String(),
-			sessionInbound.Source.Network == net.Network_TCP)
+		uid, speedLimiter, reject := limit.CheckLimit(
+			user.Email,
+			extractSourceIP(sessionInbound),
+			sessionInbound.Source.Network == net.Network_TCP,
+		)
 		if reject {
 			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
+			if uid == 0 && sessionInbound.Conn != nil {
+				_ = sessionInbound.Conn.Close()
+			}
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		var lm *LinkManager
-		if lmloaded, ok := d.LinkManagers.Load(user.Email); !ok {
-			lm = &LinkManager{
-				links: make(map[*ManagedWriter]buf.Reader),
-			}
-			d.LinkManagers.Store(user.Email, lm)
-		} else {
-			lm = lmloaded.(*LinkManager)
-		}
 		managedWriter := &ManagedWriter{
-			writer:  outbound.Writer,
-			manager: lm,
+			writer: outbound.Writer,
+			conn:   sessionInbound.Conn,
 		}
 		outbound.Writer = managedWriter
-		if w != nil {
+
+		var upBucket, downBucket *rate.DynamicBucket
+		if speedLimiter != nil {
 			sessionInbound.CanSpliceCopy = 3
-			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
-		}
-		var t *counter.TrafficCounter
-		if c, ok := d.Counter.Load(sessionInbound.Tag); !ok {
-			t = counter.NewTrafficCounter()
-			d.Counter.Store(sessionInbound.Tag, t)
-		} else {
-			t = c.(*counter.TrafficCounter)
+			upBucket = speedLimiter.Up
+			downBucket = speedLimiter.Down
+			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, downBucket)
 		}
 
-		ts := t.GetCounter(user.Email)
-		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
-		outbound.Reader = &CounterReader{
-			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
-			Counter: &ts.UpCounter,
+		t := d.getOrCreateTrafficCounter(sessionInbound.Tag)
+		ts := t.GetCounterWithUID(user.Email, uid)
+		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter, Window: &ts.WindowTraffic}
+		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter, Window: &ts.WindowTraffic}
+
+		outbound.Reader = newTrackedTimeoutReader(outbound.Reader, upcounter, upBucket)
+		if sniffingRequest.Enabled {
+			outbound.Reader = &cachedReader{
+				reader: outbound.Reader.(buf.TimeoutReader),
+			}
 		}
-		lm.AddLink(managedWriter, outbound.Reader)
+		d.getOrCreateLinkManager(user.Email, managedWriter, outbound.Reader)
+		// Keep *dispatcher.SizeStatWriter outermost so unthrottled Vision splice() still penetrates.
 		outbound.Writer = &dispatcher.SizeStatWriter{
 			Counter: downcounter,
 			Writer:  outbound.Writer,
 		}
 	}
 
-	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
 		d.routedDispatch(ctx, outbound, destination)
 	} else {
-		cReader := &cachedReader{
-			reader: outbound.Reader.(buf.TimeoutReader),
+		var cReader *cachedReader
+		if existing, ok := outbound.Reader.(*cachedReader); ok {
+			cReader = existing
+		} else {
+			timeoutReader, ok := outbound.Reader.(buf.TimeoutReader)
+			if !ok {
+				timeoutReader = &buf.TimeoutWrapperReader{Reader: outbound.Reader}
+			}
+			cReader = &cachedReader{
+				reader: timeoutReader,
+			}
+			outbound.Reader = cReader
 		}
-		outbound.Reader = cReader
 		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
 		if err == nil {
 			content.Protocol = result.Protocol()
@@ -433,7 +495,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 				protocol = resComp.ProtocolForDomainResult()
 			}
 			isFakeIP := false
-			if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
+			if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && ob.Target.Address.Family().IsIP() && fkr0.IsIPInIPPool(ob.Target.Address) {
 				isFakeIP = true
 			}
 			if sniffingRequest.RouteOnly && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {

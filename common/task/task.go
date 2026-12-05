@@ -17,6 +17,26 @@ type Task struct {
 	Running  bool
 	ReloadCh chan struct{}
 	Stop     chan struct{}
+	cancel   context.CancelFunc
+}
+
+func (t *Task) effectiveInterval() time.Duration {
+	t.Access.RLock()
+	interval := t.Interval
+	t.Access.RUnlock()
+	if interval <= 0 {
+		return 60 * time.Second
+	}
+	return interval
+}
+
+func (t *Task) UpdateInterval(interval time.Duration) {
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	t.Access.Lock()
+	t.Interval = interval
+	t.Access.Unlock()
 }
 
 func (t *Task) Start(first bool) error {
@@ -26,69 +46,83 @@ func (t *Task) Start(first bool) error {
 		return nil
 	}
 	t.Running = true
-	t.Stop = make(chan struct{})
+	stopCh := make(chan struct{})
+	t.Stop = stopCh
+	baseCtx, cancel := context.WithCancel(context.Background())
+	t.cancel = cancel
 	t.Access.Unlock()
+
 	go func() {
-		timer := time.NewTimer(t.Interval)
+		interval := t.effectiveInterval()
+		timer := time.NewTimer(interval)
 		defer timer.Stop()
+
 		if first {
-			if err := t.ExecuteWithTimeout(); err != nil {
+			if err := t.executeOnce(baseCtx, interval); err != nil {
 				return
 			}
+			interval = t.effectiveInterval()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(interval)
 		}
 
 		for {
-			timer.Reset(t.Interval)
 			select {
 			case <-timer.C:
-				// continue
-			case <-t.Stop:
+			case <-stopCh:
 				return
 			}
 
-			if err := t.ExecuteWithTimeout(); err != nil {
-				log.Errorf("Task %s execution error: %v", t.Name, err)
+			if err := t.executeOnce(baseCtx, interval); err != nil {
+				if baseCtx.Err() == nil {
+					log.Errorf("Task %s execution error: %v", t.Name, err)
+				}
 				return
 			}
+
+			interval = t.effectiveInterval()
+			timer.Reset(interval)
 		}
 	}()
 
 	return nil
 }
 
-func (t *Task) ExecuteWithTimeout() error {
-	ctx, cancel := context.WithTimeout(context.Background(), min(5*t.Interval, 5*time.Minute))
-	defer cancel()
-	done := make(chan error, 1)
-
-	go func() {
-		done <- t.Execute(ctx)
-	}()
-
-	select {
-	case <-ctx.Done():
-		log.Errorf("Task %s execution timed out, reloading", t.Name)
-		if t.ReloadCh != nil {
-			select {
-			case t.ReloadCh <- struct{}{}:
-			default:
-			}
-		} else {
-			log.Panic("Reload failed")
-		}
-		return nil
-	case err := <-done:
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil
-		}
-		return err
+func (t *Task) executeOnce(baseCtx context.Context, interval time.Duration) error {
+	timeout := min(3*interval, 5*time.Minute)
+	if timeout < 15*time.Second {
+		timeout = 15 * time.Second
 	}
+	ctx, cancel := context.WithTimeout(baseCtx, timeout)
+	defer cancel()
+
+	err := t.Execute(ctx)
+	if err == nil {
+		return nil
+	}
+	if baseCtx.Err() != nil {
+		return baseCtx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		log.Warnf("Task %s execution timed out, will retry next interval", t.Name)
+		return nil
+	}
+	return err
 }
 
 func (t *Task) safeStop() {
 	t.Access.Lock()
 	if t.Running {
 		t.Running = false
+		if t.cancel != nil {
+			t.cancel()
+			t.cancel = nil
+		}
 		close(t.Stop)
 	}
 	t.Access.Unlock()

@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"reflect"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -12,14 +13,12 @@ import (
 )
 
 func (c *Controller) startTasks(node *panel.NodeInfo) {
-	// fetch node info task
 	c.nodeInfoMonitorPeriodic = &task.Task{
 		Name:     "nodeInfoMonitor",
 		Interval: node.PullInterval,
 		Execute:  c.nodeInfoMonitor,
 		ReloadCh: c.server.ReloadCh,
 	}
-	// fetch user list task
 	c.userReportPeriodic = &task.Task{
 		Name:     "reportUserTrafficTask",
 		Interval: node.PushInterval,
@@ -27,29 +26,34 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 		ReloadCh: c.server.ReloadCh,
 	}
 	log.WithField("tag", c.tag).Info("Start monitor node status")
-	// delay to start nodeInfoMonitor
 	_ = c.nodeInfoMonitorPeriodic.Start(false)
 	log.WithField("tag", c.tag).Info("Start report node status")
 	_ = c.userReportPeriodic.Start(false)
-	if node.Security == panel.Tls {
-		switch c.info.Common.CertInfo.CertMode {
-		case "none", "", "file", "self", "remote":
-		default:
-			c.renewCertPeriodic = &task.Task{
-				Name:     "renewCertTask",
-				Interval: time.Hour * 24,
-				Execute:  c.renewCertTask,
-				ReloadCh: c.server.ReloadCh,
-			}
-			log.WithField("tag", c.tag).Info("Start renew cert")
-			// delay to start renewCert
-			_ = c.renewCertPeriodic.Start(true)
+	if needsRenewTask(node) {
+		c.renewCertPeriodic = &task.Task{
+			Name:     "renewCertTask",
+			Interval: time.Hour * 24,
+			Execute:  c.renewCertTask,
+			ReloadCh: c.server.ReloadCh,
 		}
+		log.WithField("tag", c.tag).Info("Start renew cert")
+		_ = c.renewCertPeriodic.Start(true)
 	}
 }
 
-func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
-	// get node info
+func (c *Controller) triggerFullReload() {
+	if c.server != nil && c.server.ReloadCh != nil {
+		select {
+		case c.server.ReloadCh <- struct{}{}:
+		default:
+		}
+	} else {
+		log.Error("Reload channel is nil")
+	}
+}
+
+func (c *Controller) nodeInfoMonitor(ctx context.Context) error {
+	// 1. Check panel node config changes outside controller mutex
 	newN, err := c.apiClient.GetNodeInfo(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -62,59 +66,89 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		return nil
 	}
 	if newN != nil {
-		log.WithFields(log.Fields{
-			"tag": c.tag,
-		}).Error("Got new node info, reload")
-		if c.server.ReloadCh != nil {
-			select {
-			case c.server.ReloadCh <- struct{}{}:
-			default:
+		log.WithField("tag", c.tag).Info("Got updated node info")
+		c.mu.Lock()
+		canHotReload := c.info != nil && c.info.Common != nil && newN.Tag == c.tag && reflect.DeepEqual(c.info.Common.Routes, newN.Common.Routes)
+		var hotErr error
+		if canHotReload {
+			hotErr = c.reloadInboundLocked(newN)
+		}
+		c.mu.Unlock()
+
+		if !canHotReload || hotErr != nil {
+			if hotErr != nil {
+				log.WithFields(log.Fields{"tag": c.tag, "err": hotErr}).Warn("Single-node hot reload failed, triggering full reload")
 			}
+			c.apiClient.ResetNodeETag()
+			c.triggerFullReload()
+			return nil
+		}
+	} else {
+		log.WithField("tag", c.tag).Debug("Node info no change")
+		// 2. Detect external certificate updates on disk (e.g. file/dns/http cert replacement)
+		c.mu.Lock()
+		if c.checkCertFileUpdatedLocked() {
+			log.WithField("tag", c.tag).Info("Detected on-disk certificate update, reloading inbound")
+			c.reloadCertInboundLocked()
+		}
+		c.mu.Unlock()
+	}
+
+	// 3. Check user list updates (distinguishing HTTP 304 from 200 OK empty list)
+	var newU []panel.UserInfo
+	pulledUsers, err := c.apiClient.GetUserList(ctx)
+	if err != nil {
+		if errors.Is(err, panel.ErrUserListNotModified) {
+			log.WithField("tag", c.tag).Debug("User list no change (304)")
+		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
 		} else {
-			log.Panic("Reload failed")
+			log.WithFields(log.Fields{
+				"tag": c.tag,
+				"err": err,
+			}).Error("Get user list failed")
+			return nil
 		}
+	} else {
+		if pulledUsers == nil {
+			pulledUsers = make([]panel.UserInfo, 0)
+		}
+		newU = pulledUsers
 	}
-	log.WithField("tag", c.tag).Debug("Node info no change")
 
-	// get user info
-	newU, err := c.apiClient.GetUserList(ctx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+	// 4. Refresh panel alive list independently so DeviceLimit stays accurate even when user list is 304
+	newA, aliveErr := c.apiClient.GetUserAlive(ctx)
+	if aliveErr != nil {
+		if errors.Is(aliveErr, context.Canceled) || errors.Is(aliveErr, context.DeadlineExceeded) {
+			return aliveErr
 		}
 		log.WithFields(log.Fields{
 			"tag": c.tag,
-			"err": err,
-		}).Error("Get user list failed")
-		return nil
+			"err": aliveErr,
+		}).Warn("Get alive list failed, keeping previous alive cache")
+	} else if newA != nil {
+		c.limiter.SetAliveList(newA)
 	}
-	// get user alive
-	newA, err := c.apiClient.GetUserAlive(ctx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
-		log.WithFields(log.Fields{
-			"tag": c.tag,
-			"err": err,
-		}).Error("Get alive list failed")
+
+	if newU == nil {
 		return nil
 	}
 
-	// update alive list
-	if newA != nil {
-		c.limiter.AliveList = newA
-	}
-	// node no changed, check users
-	if len(newU) == 0 {
-		log.WithField("tag", c.tag).Debug("User list no change")
-		return nil
-	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	deleted, added, modified := compareUserList(c.userList, newU)
+	if len(deleted) == 0 && len(added) == 0 && len(modified) == 0 {
+		c.userList = newU
+		return nil
+	}
+
+	// Update limiter BEFORE removing users from inbound so kicked/reset users cannot race new streams
+	c.limiter.UpdateUser(c.tag, added, deleted, modified)
+
 	if len(deleted) > 0 {
-		// have deleted users
-		err = c.server.DelUsers(deleted, c.tag, c.info)
-		if err != nil {
+		if err = c.server.DelUsers(deleted, c.tag, c.info); err != nil {
+			c.apiClient.ResetUserETag()
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
@@ -123,23 +157,18 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		}
 	}
 	if len(added) > 0 {
-		// have added users
-		_, err = c.server.AddUsers(&vCore.AddUsersParams{
+		if _, err = c.server.AddUsers(&vCore.AddUsersParams{
 			Tag:      c.tag,
 			NodeInfo: c.info,
 			Users:    added,
-		})
-		if err != nil {
+		}); err != nil {
+			c.apiClient.ResetUserETag()
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
 			}).Error("Add users failed")
 			return nil
 		}
-	}
-	if len(added) > 0 || len(deleted) > 0 || len(modified) > 0 {
-		// update Limiter
-		c.limiter.UpdateUser(c.tag, added, deleted, modified)
 	}
 	c.userList = newU
 	log.WithField("tag", c.tag).Infof("%d user deleted, %d user added, %d user modified", len(deleted), len(added), len(modified))

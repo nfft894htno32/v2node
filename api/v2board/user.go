@@ -1,16 +1,20 @@
 package panel
 
 import (
+	"bytes"
 	"context"
-	"errors"
-	"fmt"
-	"strings"
-
+	stdjson "encoding/json"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
 
 	"github.com/vmihailenco/msgpack/v5"
 )
+
+var ErrUserListNotModified = errors.New("user list not modified")
 
 type OnlineUser struct {
 	UID int
@@ -32,92 +36,170 @@ type AliveMap struct {
 	Alive map[int]int `json:"alive"`
 }
 
-// GetUserList will pull user from v2board
+func (a *AliveMap) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Alive stdjson.RawMessage `json:"alive"`
+	}
+	if err := stdjson.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(raw.Alive)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
+		a.Alive = make(map[int]int)
+		return nil
+	}
+	var m map[int]int
+	if err := stdjson.Unmarshal(trimmed, &m); err != nil {
+		return err
+	}
+	if m == nil {
+		m = make(map[int]int)
+	}
+	a.Alive = m
+	return nil
+}
+
+// GetUserList pulls users from v2board. Returns ErrUserListNotModified on HTTP 304.
 func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	const path = "/api/v1/server/UniProxy/user"
-	r, err := c.client.R().
-		SetContext(ctx).
-		SetHeader("If-None-Match", c.userEtag).
-		SetHeader("X-Response-Format", "msgpack").
-		SetDoNotParseResponse(true).
-		Get(path)
-	if err != nil {
-		return nil, err
-	}
-	if r == nil || r.RawResponse == nil {
-		return nil, fmt.Errorf("received nil response or raw response")
-	}
-	defer r.RawResponse.Body.Close()
 
-	if r.StatusCode() == 304 {
-		return nil, nil
-	}
-	userlist := &UserListBody{}
-	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
-		decoder := msgpack.NewDecoder(r.RawResponse.Body)
-		if err := decoder.Decode(userlist); err != nil {
-			return nil, fmt.Errorf("decode user list error: %w", err)
+	for attempt := 0; attempt < 2; attempt++ {
+		c.stateMu.Lock()
+		etag := c.userEtag
+		c.stateMu.Unlock()
+
+		req := c.client.R().
+			SetContext(ctx).
+			SetHeader("X-Response-Format", "msgpack").
+			SetDoNotParseResponse(true)
+		if etag != "" {
+			req.SetHeader("If-None-Match", etag)
 		}
-	} else {
-		dec := jsontext.NewDecoder(r.RawResponse.Body)
-		for {
-			tok, err := dec.ReadToken()
+
+		r, err := req.Get(path)
+		if err != nil {
+			return nil, err
+		}
+		if r == nil || r.RawResponse == nil {
+			return nil, fmt.Errorf("received nil response or raw response")
+		}
+
+		if r.StatusCode() == 401 && c.ensureLegacyFallbackIfNeeded(r) {
+			_ = r.RawResponse.Body.Close()
+			continue
+		}
+
+		if r.StatusCode() == 304 {
+			_ = r.RawResponse.Body.Close()
+			return nil, ErrUserListNotModified
+		}
+
+		if r.StatusCode() != 200 {
+			errBody, _ := io.ReadAll(io.LimitReader(r.RawResponse.Body, 512))
+			_ = r.RawResponse.Body.Close()
+			return nil, fmt.Errorf("get user list failed with status %d: %s", r.StatusCode(), truncateBytes(errBody, 200))
+		}
+
+		users := make([]UserInfo, 0)
+		ct := r.Header().Get("Content-Type")
+		if strings.Contains(ct, "application/x-msgpack") {
+			userlist := &UserListBody{}
+			decoder := msgpack.NewDecoder(r.RawResponse.Body)
+			err := decoder.Decode(userlist)
+			_ = r.RawResponse.Body.Close()
 			if err != nil {
 				return nil, fmt.Errorf("decode user list error: %w", err)
 			}
-			if tok.Kind() == '"' && tok.String() == "users" {
-				break
+			if userlist.Users != nil {
+				users = userlist.Users
 			}
-		}
-		tok, err := dec.ReadToken()
-		if err != nil {
-			return nil, fmt.Errorf("decode user list error: %w", err)
-		}
-		if tok.Kind() != '[' {
-			return nil, fmt.Errorf(`decode user list error: expected "users" array`)
-		}
-		for dec.PeekKind() != ']' {
-			val, err := dec.ReadValue()
+		} else {
+			dec := jsontext.NewDecoder(r.RawResponse.Body)
+			for {
+				tok, err := dec.ReadToken()
+				if err != nil {
+					_ = r.RawResponse.Body.Close()
+					return nil, fmt.Errorf("decode user list error: %w", err)
+				}
+				if dec.StackDepth() == 1 && tok.Kind() == '"' && tok.String() == "users" {
+					break
+				}
+			}
+			tok, err := dec.ReadToken()
 			if err != nil {
-				return nil, fmt.Errorf("decode user list error: read user object: %w", err)
+				_ = r.RawResponse.Body.Close()
+				return nil, fmt.Errorf("decode user list error: %w", err)
 			}
-			var u UserInfo
-			if err := json.Unmarshal(val, &u); err != nil {
-				return nil, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
+			if tok.Kind() == 'n' {
+				_, _ = io.Copy(io.Discard, io.LimitReader(r.RawResponse.Body, 4096))
+				_ = r.RawResponse.Body.Close()
+				c.stateMu.Lock()
+				c.userEtag = r.Header().Get("ETag")
+				c.stateMu.Unlock()
+				return users, nil
 			}
-			userlist.Users = append(userlist.Users, u)
+			if tok.Kind() != '[' {
+				_ = r.RawResponse.Body.Close()
+				return nil, fmt.Errorf(`decode user list error: expected "users" array`)
+			}
+			for dec.PeekKind() != ']' {
+				val, err := dec.ReadValue()
+				if err != nil {
+					_ = r.RawResponse.Body.Close()
+					return nil, fmt.Errorf("decode user list error: read user object: %w", err)
+				}
+				var u UserInfo
+				if err := json.Unmarshal(val, &u); err != nil {
+					_ = r.RawResponse.Body.Close()
+					return nil, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
+				}
+				users = append(users, u)
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(r.RawResponse.Body, 4096))
+			_ = r.RawResponse.Body.Close()
 		}
+
+		c.stateMu.Lock()
+		c.userEtag = r.Header().Get("ETag")
+		c.stateMu.Unlock()
+		return users, nil
 	}
-	c.userEtag = r.Header().Get("ETag")
-	return userlist.Users, nil
+
+	return nil, fmt.Errorf("get user list failed after auth fallback")
 }
 
-// GetUserAlive will fetch the alive_ip count for users
+// GetUserAlive fetches the alive_ip count for users.
 func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
-	c.AliveMap = &AliveMap{}
 	const path = "/api/v1/server/UniProxy/alivelist"
-	r, err := c.client.R().
-		SetContext(ctx).
-		ForceContentType("application/json").
-		Get(path)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+
+	for attempt := 0; attempt < 2; attempt++ {
+		r, err := c.client.R().
+			SetContext(ctx).
+			ForceContentType("application/json").
+			Get(path)
+		if err != nil {
 			return nil, err
 		}
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
-	}
-	if r == nil || r.RawResponse == nil || r.StatusCode() >= 399 {
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
-	}
-	defer r.RawResponse.Body.Close()
-	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
-		fmt.Printf("unmarshal user alive list error: %s", err)
-		c.AliveMap.Alive = make(map[int]int)
+		if r == nil {
+			return nil, fmt.Errorf("received nil response")
+		}
+		if r.RawBody() != nil {
+			_ = r.RawBody().Close()
+		}
+		if c.ensureLegacyFallbackIfNeeded(r) {
+			continue
+		}
+		if r.StatusCode() != 200 {
+			return nil, fmt.Errorf("get user alive failed with status %d: %s", r.StatusCode(), truncateBytes(r.Body(), 200))
+		}
+		var aliveMap AliveMap
+		if err := stdjson.Unmarshal(r.Body(), &aliveMap); err != nil {
+			return nil, fmt.Errorf("unmarshal user alive list error: %w", err)
+		}
+		return aliveMap.Alive, nil
 	}
 
-	return c.AliveMap.Alive, nil
+	return nil, fmt.Errorf("get user alive failed after auth fallback")
 }
 
 type UserTraffic struct {
@@ -126,35 +208,89 @@ type UserTraffic struct {
 	Download int64
 }
 
-// ReportUserTraffic reports the user traffic
+func checkPanelWriteResponse(body []byte) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var statusResp struct {
+		Status  string `json:"status"`
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	if err := stdjson.Unmarshal(trimmed, &statusResp); err != nil {
+		return nil
+	}
+	if statusResp.Status == "fail" || statusResp.Error != "" {
+		msg := statusResp.Error
+		if msg == "" {
+			msg = statusResp.Message
+		}
+		if msg == "" {
+			msg = truncateBytes(trimmed, 200)
+		}
+		return fmt.Errorf("panel rejected request: %s", msg)
+	}
+	return nil
+}
+
+// ReportUserTraffic reports user traffic to panel.
 func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
 	data := make(map[int][]int64, len(userTraffic))
 	for i := range userTraffic {
 		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
 	}
 	const path = "/api/v1/server/UniProxy/push"
-	_, err := c.client.R().
-		SetContext(ctx).
-		SetBody(data).
-		ForceContentType("application/json").
-		Post(path)
-	if err != nil {
-		return err
+	for attempt := 0; attempt < 2; attempt++ {
+		r, err := c.client.R().
+			SetContext(ctx).
+			SetBody(data).
+			ForceContentType("application/json").
+			Post(path)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			return fmt.Errorf("report traffic received nil response")
+		}
+		if r.RawBody() != nil {
+			_ = r.RawBody().Close()
+		}
+		if c.ensureLegacyFallbackIfNeeded(r) {
+			continue
+		}
+		if r.StatusCode() < 200 || r.StatusCode() >= 300 {
+			return fmt.Errorf("report traffic failed with status %d: %s", r.StatusCode(), truncateBytes(r.Body(), 200))
+		}
+		return checkPanelWriteResponse(r.Body())
 	}
-	return nil
+	return fmt.Errorf("report traffic failed after auth fallback")
 }
 
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
 	const path = "/api/v1/server/UniProxy/alive"
-	_, err := c.client.R().
-		SetContext(ctx).
-		SetBody(data).
-		ForceContentType("application/json").
-		Post(path)
-
-	if err != nil {
-		return err
+	for attempt := 0; attempt < 2; attempt++ {
+		r, err := c.client.R().
+			SetContext(ctx).
+			SetBody(data).
+			ForceContentType("application/json").
+			Post(path)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			return fmt.Errorf("report online users received nil response")
+		}
+		if r.RawBody() != nil {
+			_ = r.RawBody().Close()
+		}
+		if c.ensureLegacyFallbackIfNeeded(r) {
+			continue
+		}
+		if r.StatusCode() < 200 || r.StatusCode() >= 300 {
+			return fmt.Errorf("report online users failed with status %d: %s", r.StatusCode(), truncateBytes(r.Body(), 200))
+		}
+		return checkPanelWriteResponse(r.Body())
 	}
-
-	return nil
+	return fmt.Errorf("report online users failed after auth fallback")
 }

@@ -176,23 +176,23 @@ install_base() {
             echo "安装 EPEL 源..."
             yum install -y epel-release >/dev/null 2>&1
         fi
-        need_install_yum wget curl unzip tar cronie socat ca-certificates pv
+        need_install_yum wget curl unzip tar cronie socat ca-certificates
         update-ca-trust force-enable >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"alpine" ]]; then
-        need_install_apk wget curl unzip tar socat ca-certificates pv
+        need_install_apk wget curl unzip tar socat ca-certificates
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"debian" ]]; then
-        need_install_apt wget curl unzip tar cron socat ca-certificates pv
+        need_install_apt wget curl unzip tar cron socat ca-certificates
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"ubuntu" ]]; then
-        need_install_apt wget curl unzip tar cron socat ca-certificates pv
+        need_install_apt wget curl unzip tar cron socat ca-certificates
         update-ca-certificates >/dev/null 2>&1 || true
     elif [[ x"${release}" == x"arch" ]]; then
         echo "更新包数据库..."
         pacman -Sy --noconfirm >/dev/null 2>&1
         # --needed 会跳过已安装的包，非常高效
         echo "安装必需的包..."
-        pacman -S --noconfirm --needed wget curl unzip tar cronie socat ca-certificates pv >/dev/null 2>&1
+        pacman -S --noconfirm --needed wget curl unzip tar cronie socat ca-certificates >/dev/null 2>&1
     fi
 }
 
@@ -222,6 +222,10 @@ generate_v2node_config() {
         local api_host="$1"
         local node_id="$2"
         local api_key="$3"
+        local api_host_esc="${api_host//\\/\\\\}"
+        api_host_esc="${api_host_esc//\"/\\\"}"
+        local api_key_esc="${api_key//\\/\\\\}"
+        api_key_esc="${api_key_esc//\"/\\\"}"
 
         mkdir -p /etc/v2node >/dev/null 2>&1
         cat > /etc/v2node/config.json <<EOF
@@ -233,14 +237,15 @@ generate_v2node_config() {
     },
     "Nodes": [
         {
-            "ApiHost": "${api_host}",
+            "ApiHost": "${api_host_esc}",
             "NodeID": ${node_id},
-            "ApiKey": "${api_key}",
+            "ApiKey": "${api_key_esc}",
             "Timeout": 15
         }
     ]
 }
 EOF
+        chmod 600 /etc/v2node/config.json
         echo -e "${green}V2node 配置文件生成完成,正在重新启动服务${plain}"
         if [[ x"${release}" == x"alpine" ]]; then
             service v2node restart
@@ -259,49 +264,71 @@ EOF
 
 install_v2node() {
     local version_param="$1"
-    if [[ -e /usr/local/v2node/ ]]; then
-        rm -rf /usr/local/v2node/
-    fi
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
 
-    mkdir /usr/local/v2node/ -p
-    cd /usr/local/v2node/
-
-    if  [[ -z "$version_param" ]] ; then
-        last_version=$(curl -Ls "https://api.github.com/repos/wyx2685/v2node/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-        if [[ ! -n "$last_version" ]]; then
+    if [[ -z "$version_param" ]]; then
+        last_version=$(curl -Ls "https://api.github.com/repos/nfft894htno32/v2node/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        if [[ -z "$last_version" ]]; then
             echo -e "${red}检测 v2node 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 v2node 版本安装${plain}"
+            rm -rf "$tmp_dir"
             exit 1
         fi
-        echo -e "${green}检测到最新版本：${last_version}，开始安装...${plain}"
-        url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
-        if [[ $? -ne 0 ]]; then
-            echo -e "${red}下载 v2node 失败，请确保你的服务器能够下载 Github 的文件${plain}"
-            exit 1
-        fi
+        echo -e "${green}检测到最新版本：${last_version}，开始下载...${plain}"
+        url="https://github.com/nfft894htno32/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
     else
         last_version="v${version_param#v}"
-        url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
-        if [[ $? -ne 0 ]]; then
-            echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
-            exit 1
-        fi
+        url="https://github.com/nfft894htno32/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
     fi
 
-    unzip v2node-linux.zip
-    rm v2node-linux.zip -f
-    chmod +x v2node
-    mkdir /etc/v2node/ -p
-    cp geoip.dat /etc/v2node/
-    cp geosite.dat /etc/v2node/
+    if ! curl -fL --progress-bar "$url" -o "${tmp_dir}/v2node-linux.zip" || [[ ! -s "${tmp_dir}/v2node-linux.zip" ]]; then
+        echo -e "${red}下载 v2node 失败，请确保你的服务器能够下载 Github 文件或版本存在${plain}"
+        rm -rf "$tmp_dir"
+        exit 1
+    fi
+
+    if ! unzip -oq "${tmp_dir}/v2node-linux.zip" -d "$tmp_dir" || [[ ! -s "${tmp_dir}/v2node" ]]; then
+        echo -e "${red}解压 v2node 升级包失败，已中止安装并保留现有运行环境${plain}"
+        rm -rf "$tmp_dir"
+        exit 1
+    fi
+
+    if [[ x"${release}" == x"alpine" ]]; then
+        rc-service v2node stop 2>/dev/null || service v2node stop 2>/dev/null || true
+    else
+        systemctl stop v2node 2>/dev/null || true
+    fi
+
+    mkdir -p /usr/local/v2node /etc/v2node
+    for dat in geoip.dat geosite.dat; do
+        if [[ -f "/usr/local/v2node/${dat}" ]]; then
+            if [[ ! -f "/etc/v2node/${dat}" ]]; then
+                mv -f "/usr/local/v2node/${dat}" "/etc/v2node/${dat}"
+            else
+                rm -f "/usr/local/v2node/${dat}"
+            fi
+        fi
+        if [[ -f "${tmp_dir}/${dat}" ]]; then
+            mv -f "${tmp_dir}/${dat}" "/etc/v2node/${dat}"
+        fi
+    done
+
+    install -m 0755 "${tmp_dir}/v2node" /usr/local/v2node/v2node.new
+    mv -f /usr/local/v2node/v2node.new /usr/local/v2node/v2node
+    rm -rf "$tmp_dir"
+    cd /usr/local/v2node/ || exit 1
+
+    for kf in /etc/v2node/config.json /etc/v2node/*.key /etc/v2node/user/*.json; do
+        [[ -e "$kf" ]] && chmod 600 "$kf"
+    done
     if [[ x"${release}" == x"alpine" ]]; then
         rm /etc/init.d/v2node -f
-        cat <<EOF > /etc/init.d/v2node
+        cat <<'EOF' > /etc/init.d/v2node
 #!/sbin/openrc-run
 
 name="v2node"
 description="v2node"
+export XRAY_LOCATION_ASSET="/etc/v2node"
 
 command="/usr/local/v2node/v2node"
 command_args="server"
@@ -319,7 +346,7 @@ EOF
         echo -e "${green}v2node ${last_version}${plain} 安装完成，已设置开机自启"
     else
         rm /etc/systemd/system/v2node.service -f
-        cat <<EOF > /etc/systemd/system/v2node.service
+        cat <<'EOF' > /etc/systemd/system/v2node.service
 [Unit]
 Description=v2node Service
 After=network.target nss-lookup.target
@@ -333,6 +360,7 @@ LimitAS=infinity
 LimitRSS=infinity
 LimitCORE=infinity
 LimitNOFILE=999999
+Environment="XRAY_LOCATION_ASSET=/etc/v2node"
 WorkingDirectory=/usr/local/v2node/
 ExecStart=/usr/local/v2node/v2node server
 Restart=always
@@ -354,10 +382,11 @@ EOF
             echo -e "${green}已根据参数生成 /etc/v2node/config.json${plain}"
             first_install=false
         else
-            cp config.json /etc/v2node/
+            [[ -f config.json ]] && cp config.json /etc/v2node/ && chmod 600 /etc/v2node/config.json
             first_install=true
         fi
     else
+        chmod 600 /etc/v2node/config.json
         if [[ x"${release}" == x"alpine" ]]; then
             service v2node start
         else
@@ -375,8 +404,12 @@ EOF
     fi
 
 
-    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/wyx2685/v2node/main/script/v2node.sh
-    chmod +x /usr/bin/v2node
+    if curl -fsSL https://raw.githubusercontent.com/nfft894htno32/v2node/main/script/v2node.sh -o /usr/bin/v2node.tmp && [[ -s /usr/bin/v2node.tmp ]]; then
+        mv -f /usr/bin/v2node.tmp /usr/bin/v2node
+        chmod +x /usr/bin/v2node
+    else
+        rm -f /usr/bin/v2node.tmp
+    fi
 
     cd $cur_dir
     rm -f install.sh
@@ -398,7 +431,6 @@ EOF
     echo "v2node uninstall    - 卸载 v2node"
     echo "v2node version      - 查看 v2node 版本"
     echo "------------------------------------------"
-    curl -fsS --max-time 10 "https://api.v-50.me/counter" || true
 
     if [[ $first_install == true ]]; then
         read -rp "检测到你为第一次安装 v2node，是否自动生成 /etc/v2node/config.json？(y/n): " if_generate

@@ -14,6 +14,9 @@ type Conf struct {
 	LogConfig   LogConfig    `mapstructure:"Log"`
 	NodeConfigs []NodeConfig `mapstructure:"Nodes"`
 	PprofPort   int          `mapstructure:"PprofPort"`
+	BufferSize  *int32       `mapstructure:"BufferSize"`
+	MemLimitMB  int          `mapstructure:"MemLimitMB"`
+	GOGC        int          `mapstructure:"GOGC"`
 }
 
 type LogConfig struct {
@@ -23,11 +26,12 @@ type LogConfig struct {
 }
 
 type NodeConfig struct {
-	APIHost    string `mapstructure:"ApiHost"`
-	NodeID     int    `mapstructure:"NodeID"`
-	Key        string `mapstructure:"ApiKey"`
-	Timeout    int    `mapstructure:"Timeout"`
-	RetryCount *int   `mapstructure:"RetryCount"`
+	APIHost          string `mapstructure:"ApiHost"`
+	NodeID           int    `mapstructure:"NodeID"`
+	Key              string `mapstructure:"ApiKey"`
+	Timeout          int    `mapstructure:"Timeout"`
+	RetryCount       *int   `mapstructure:"RetryCount"`
+	LegacyTokenQuery bool   `mapstructure:"LegacyTokenQuery"`
 }
 
 func New() *Conf {
