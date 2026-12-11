@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wyx2685/v2node/common/sysmem"
 	panel "github.com/wyx2685/v2node/api/v2board"
+	"github.com/wyx2685/v2node/common/sysmem"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/inbound"
@@ -280,13 +280,150 @@ func sanitizeSplitHTTPRanges(m map[string]json.RawMessage) {
 	}
 }
 
+func defaultSplitHTTPFlowDefaultsForRAM(mem uint64) (streamWin int, connWin int, maxBufferedPosts int64) {
+	switch {
+	case mem > 0 && mem <= 384<<20:
+		return 4 << 20, 16 << 20, 32
+	case mem > 0 && mem <= 768<<20:
+		return 8 << 20, 32 << 20, 64
+	default:
+		return 16 << 20, 64 << 20, 128
+	}
+}
+
+func inspectPositiveJSONIntKey(m map[string]json.RawMessage, targetKey string) (int, bool) {
+	for k, raw := range m {
+		if !strings.EqualFold(k, targetKey) {
+			continue
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			delete(m, k)
+			return 0, false
+		}
+		var v int
+		if err := json.Unmarshal(trimmed, &v); err == nil {
+			if v <= 0 {
+				delete(m, k)
+				return 0, false
+			}
+			return v, true
+		}
+		// Keep non-integer input untouched so downstream HTTP2Config validation reports it.
+		return 0, true
+	}
+	return 0, false
+}
+
+func applySplitHTTPPerformanceDefaults(cfg *coreConf.SplitHTTPConfig, mem uint64) {
+	if cfg == nil {
+		return
+	}
+	streamWin, connWin, maxPosts := defaultSplitHTTPFlowDefaultsForRAM(mem)
+	if cfg.ScMaxBufferedPosts <= 0 {
+		cfg.ScMaxBufferedPosts = maxPosts
+	}
+
+	trimmedH2 := bytes.TrimSpace(cfg.H2Params)
+	if len(trimmedH2) == 0 || bytes.Equal(trimmedH2, []byte("null")) {
+		if encoded, err := json.Marshal(map[string]int{
+			"MaxReceiveBufferPerStream":     streamWin,
+			"MaxReceiveBufferPerConnection": connWin,
+		}); err == nil {
+			cfg.H2Params = encoded
+		}
+		return
+	}
+
+	var h2Map map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedH2, &h2Map); err != nil || h2Map == nil {
+		return
+	}
+	changed := false
+	userStreamWin, hasStreamWin := inspectPositiveJSONIntKey(h2Map, "MaxReceiveBufferPerStream")
+	if !hasStreamWin {
+		if rawVal, err := json.Marshal(streamWin); err == nil {
+			h2Map["MaxReceiveBufferPerStream"] = rawVal
+			userStreamWin = streamWin
+			changed = true
+		}
+	}
+	if _, hasConnWin := inspectPositiveJSONIntKey(h2Map, "MaxReceiveBufferPerConnection"); !hasConnWin {
+		effectiveConnWin := connWin
+		if userStreamWin > effectiveConnWin {
+			effectiveConnWin = userStreamWin
+		}
+		if rawVal, err := json.Marshal(effectiveConnWin); err == nil {
+			h2Map["MaxReceiveBufferPerConnection"] = rawVal
+			changed = true
+		}
+	}
+	if changed {
+		if encoded, err := json.Marshal(h2Map); err == nil {
+			cfg.H2Params = encoded
+		}
+	}
+}
+
+func defaultXHTTP3QuicParamsForRAM(mem uint64) *coreConf.QuicParamsConfig {
+	switch {
+	case mem > 0 && mem <= 384<<20:
+		return &coreConf.QuicParamsConfig{
+			InitStreamReceiveWindow:     512 * 1024,
+			MaxStreamReceiveWindow:      4 * 1024 * 1024,
+			InitConnectionReceiveWindow: 1536 * 1024,
+			MaxConnectionReceiveWindow:  12 * 1024 * 1024,
+		}
+	case mem > 0 && mem <= 768<<20:
+		return &coreConf.QuicParamsConfig{
+			InitStreamReceiveWindow:     1024 * 1024,
+			MaxStreamReceiveWindow:      8 * 1024 * 1024,
+			InitConnectionReceiveWindow: 3 * 1024 * 1024,
+			MaxConnectionReceiveWindow:  24 * 1024 * 1024,
+		}
+	default:
+		return &coreConf.QuicParamsConfig{
+			InitStreamReceiveWindow:     2 * 1024 * 1024,
+			MaxStreamReceiveWindow:      16 * 1024 * 1024,
+			InitConnectionReceiveWindow: 6 * 1024 * 1024,
+			MaxConnectionReceiveWindow:  48 * 1024 * 1024,
+		}
+	}
+}
+
+func applySplitHTTP3QuicDefaults(sc *coreConf.StreamConfig, mem uint64) {
+	if sc == nil {
+		return
+	}
+	isXHTTP := sc.SplitHTTPSettings != nil
+	if !isXHTTP && sc.Network != nil {
+		n := strings.ToLower(strings.TrimSpace(string(*sc.Network)))
+		isXHTTP = n == "xhttp" || n == "splithttp"
+	}
+	if !isXHTTP || !strings.EqualFold(sc.Security, "tls") || sc.TLSSettings == nil || sc.TLSSettings.ALPN == nil {
+		return
+	}
+	alpn := *sc.TLSSettings.ALPN
+	if len(alpn) != 1 || !strings.EqualFold(strings.TrimSpace(alpn[0]), "h3") {
+		return
+	}
+	if sc.FinalMask == nil {
+		sc.FinalMask = &coreConf.FinalMask{}
+	}
+	if sc.FinalMask.QuicParams == nil {
+		sc.FinalMask.QuicParams = defaultXHTTP3QuicParamsForRAM(mem)
+	}
+}
+
 func unmarshalSplitHTTPSettings(raw json.RawMessage) (*coreConf.SplitHTTPConfig, error) {
 	var topMap map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &topMap); err != nil {
 		return nil, fmt.Errorf("unmarshal xhttp settings error: %s", err)
 	}
 	if topMap == nil {
-		return &coreConf.SplitHTTPConfig{}, nil
+		cfg := &coreConf.SplitHTTPConfig{}
+		applySplitHTTPPerformanceDefaults(cfg, sysmem.TotalBytes())
+		return cfg, nil
 	}
 
 	delete(topMap, "downloadSettings")
@@ -329,6 +466,7 @@ func unmarshalSplitHTTPSettings(raw json.RawMessage) (*coreConf.SplitHTTPConfig,
 		return nil, fmt.Errorf("unmarshal xhttp settings error: %s", err)
 	}
 	cfg.Extra = nil
+	applySplitHTTPPerformanceDefaults(cfg, sysmem.TotalBytes())
 	return cfg, nil
 }
 
@@ -339,7 +477,13 @@ func applyStreamNetwork(network string, rawSettings json.RawMessage) (*coreConf.
 	}
 	if len(rawSettings) == 0 {
 		t := coreConf.TransportProtocol(norm)
-		return &coreConf.StreamConfig{Network: &t}, nil
+		sc := &coreConf.StreamConfig{Network: &t}
+		if norm == "splithttp" || norm == "xhttp" {
+			cfg := &coreConf.SplitHTTPConfig{}
+			applySplitHTTPPerformanceDefaults(cfg, sysmem.TotalBytes())
+			sc.SplitHTTPSettings = cfg
+		}
+		return sc, nil
 	}
 
 	if norm == "http" {
@@ -539,6 +683,7 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 	default:
 		break
 	}
+	applySplitHTTP3QuicDefaults(in.StreamSetting, sysmem.TotalBytes())
 	in.Tag = tag
 	return in.Build()
 }

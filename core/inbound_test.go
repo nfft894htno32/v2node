@@ -5,11 +5,16 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
+	"github.com/wyx2685/v2node/conf"
 	_ "github.com/wyx2685/v2node/core/distro/all"
+	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/splithttp"
 	xtls "github.com/xtls/xray-core/transport/internet/tls"
 )
 
@@ -410,6 +415,164 @@ func TestStage2BInboundAndCustomConfigEdgeCases(t *testing.T) {
 		}
 		if _, err := buildDefaultOutbound(false); err != nil {
 			t.Fatalf("buildDefaultOutbound failed: %v", err)
+		}
+	})
+}
+
+func TestXHTTPFlowControlAndBufferDefaults(t *testing.T) {
+	t.Run("H2Params_AutoInjected_And_ValidForNetHTTP", func(t *testing.T) {
+		cfg, err := unmarshalSplitHTTPSettings(json.RawMessage(`{"path":"/fast","mode":"auto"}`))
+		if err != nil {
+			t.Fatalf("unmarshalSplitHTTPSettings failed: %v", err)
+		}
+		if cfg.ScMaxBufferedPosts < 32 {
+			t.Fatalf("expected ScMaxBufferedPosts >= 32, got %d", cfg.ScMaxBufferedPosts)
+		}
+		if len(cfg.H2Params) == 0 {
+			t.Fatalf("expected non-empty H2Params")
+		}
+		var h2Cfg http.HTTP2Config
+		if err := json.Unmarshal(cfg.H2Params, &h2Cfg); err != nil {
+			t.Fatalf("net/http.HTTP2Config rejected H2Params (%s): %v", string(cfg.H2Params), err)
+		}
+		if h2Cfg.MaxReceiveBufferPerStream < 4<<20 || h2Cfg.MaxReceiveBufferPerConnection < 16<<20 {
+			t.Fatalf("unexpected H2 receive windows: stream=%d conn=%d", h2Cfg.MaxReceiveBufferPerStream, h2Cfg.MaxReceiveBufferPerConnection)
+		}
+	})
+
+	t.Run("H2Params_EmptyNetworkSettings_StillAppliesDefaults", func(t *testing.T) {
+		sc, err := applyStreamNetwork("xhttp", nil)
+		if err != nil {
+			t.Fatalf("applyStreamNetwork(xhttp, nil) failed: %v", err)
+		}
+		if sc.SplitHTTPSettings == nil || len(sc.SplitHTTPSettings.H2Params) == 0 {
+			t.Fatalf("expected SplitHTTPSettings with H2Params when rawSettings is empty")
+		}
+		built, err := sc.SplitHTTPSettings.Build()
+		if err != nil {
+			t.Fatalf("SplitHTTPSettings.Build failed: %v", err)
+		}
+		shCfg := built.(*splithttp.Config)
+		var h2Cfg http.HTTP2Config
+		if err := json.Unmarshal(shCfg.H2Params, &h2Cfg); err != nil {
+			t.Fatalf("unmarshal built H2Params failed: %v", err)
+		}
+		if h2Cfg.MaxReceiveBufferPerStream < 4<<20 {
+			t.Fatalf("expected stream window >= 4 MiB, got %d", h2Cfg.MaxReceiveBufferPerStream)
+		}
+	})
+
+	t.Run("H2Params_PreservesUserOverrides_And_ScalesConnWindow", func(t *testing.T) {
+		raw := json.RawMessage(`{
+			"path": "/custom",
+			"scMaxBufferedPosts": 256,
+			"extra": {
+				"h2Params": {
+					"MaxConcurrentStreams": 300,
+					"maxReceiveBufferPerStream": 100663296,
+					"maxReceiveBufferPerConnection": 0
+				}
+			}
+		}`)
+		cfg, err := unmarshalSplitHTTPSettings(raw)
+		if err != nil {
+			t.Fatalf("unmarshalSplitHTTPSettings failed: %v", err)
+		}
+		if cfg.ScMaxBufferedPosts != 256 {
+			t.Fatalf("expected explicit scMaxBufferedPosts=256 preserved, got %d", cfg.ScMaxBufferedPosts)
+		}
+		var h2Cfg http.HTTP2Config
+		if err := json.Unmarshal(cfg.H2Params, &h2Cfg); err != nil {
+			t.Fatalf("unmarshal merged H2Params (%s) failed: %v", string(cfg.H2Params), err)
+		}
+		if h2Cfg.MaxConcurrentStreams != 300 {
+			t.Fatalf("expected MaxConcurrentStreams=300 preserved, got %d", h2Cfg.MaxConcurrentStreams)
+		}
+		if h2Cfg.MaxReceiveBufferPerStream != 100663296 {
+			t.Fatalf("expected user stream window 96 MiB preserved, got %d", h2Cfg.MaxReceiveBufferPerStream)
+		}
+		if h2Cfg.MaxReceiveBufferPerConnection < h2Cfg.MaxReceiveBufferPerStream {
+			t.Fatalf("expected conn window >= stream window, got conn=%d stream=%d", h2Cfg.MaxReceiveBufferPerConnection, h2Cfg.MaxReceiveBufferPerStream)
+		}
+	})
+
+	t.Run("XHTTP3_ALPN_H3_ConfiguresQuicReceiveWindows", func(t *testing.T) {
+		certPEM, keyPEM := mustTempCertPair(t)
+		h3Node := &panel.NodeInfo{
+			Id:       21,
+			Type:     "vless",
+			Security: panel.Tls,
+			Tag:      "vless-xhttp-h3",
+			Common: &panel.CommonNode{
+				Protocol:        "vless",
+				ListenIP:        "0.0.0.0",
+				ServerPort:      8461,
+				Network:         "xhttp",
+				NetworkSettings: json.RawMessage(`{"path":"/h3"}`),
+				TlsSettings: panel.TlsSettings{
+					CertMode: "file",
+					Alpn:     []string{"h3"},
+				},
+				CertInfo: &panel.CertInfo{
+					CertMode: "file",
+					CertFile: certPEM,
+					KeyFile:  keyPEM,
+				},
+			},
+		}
+		built, err := buildInbound(h3Node, h3Node.Tag)
+		if err != nil {
+			t.Fatalf("buildInbound XHTTP/3 failed: %v", err)
+		}
+		rcInst, err := built.ReceiverSettings.GetInstance()
+		if err != nil {
+			t.Fatalf("ReceiverSettings.GetInstance failed: %v", err)
+		}
+		rc := rcInst.(*proxyman.ReceiverConfig)
+		if rc.StreamSettings == nil || rc.StreamSettings.QuicParams == nil {
+			t.Fatalf("expected StreamSettings.QuicParams populated for XHTTP/3 (ALPN=[h3])")
+		}
+		qp := rc.StreamSettings.QuicParams
+		if qp.MaxStreamReceiveWindow < 4<<20 || qp.MaxConnReceiveWindow < 12<<20 {
+			t.Fatalf("unexpected XHTTP/3 QuicParams windows: stream=%d conn=%d", qp.MaxStreamReceiveWindow, qp.MaxConnReceiveWindow)
+		}
+
+		// Ensure H2 XHTTP+TLS does NOT populate QuicParams
+		h2Node := *h3Node
+		h2Common := *h3Node.Common
+		h2Common.TlsSettings.Alpn = []string{"h2", "http/1.1"}
+		h2Node.Common = &h2Common
+		builtH2, err := buildInbound(&h2Node, "vless-xhttp-h2")
+		if err != nil {
+			t.Fatalf("buildInbound XHTTP/2 failed: %v", err)
+		}
+		rcH2Inst, _ := builtH2.ReceiverSettings.GetInstance()
+		rcH2 := rcH2Inst.(*proxyman.ReceiverConfig)
+		if rcH2.StreamSettings != nil && rcH2.StreamSettings.QuicParams != nil {
+			t.Fatalf("expected nil QuicParams when ALPN is not solely [h3], got %+v", (*internet.QuicParams)(rcH2.StreamSettings.QuicParams))
+		}
+	})
+
+	t.Run("RAMTierHelpers_And_EffectiveBufferSize", func(t *testing.T) {
+		if s, c, p := defaultSplitHTTPFlowDefaultsForRAM(256 << 20); s != 4<<20 || c != 16<<20 || p != 32 {
+			t.Fatalf("unexpected <=384MiB H2 defaults: %d %d %d", s, c, p)
+		}
+		if s, c, p := defaultSplitHTTPFlowDefaultsForRAM(512 << 20); s != 8<<20 || c != 32<<20 || p != 64 {
+			t.Fatalf("unexpected <=768MiB H2 defaults: %d %d %d", s, c, p)
+		}
+		if s, c, p := defaultSplitHTTPFlowDefaultsForRAM(2 << 30); s != 16<<20 || c != 64<<20 || p != 128 {
+			t.Fatalf("unexpected >768MiB H2 defaults: %d %d %d", s, c, p)
+		}
+		if defaultBufferSizeKiBForRAM(256<<20) != 32 || defaultBufferSizeKiBForRAM(512<<20) != 128 || defaultBufferSizeKiBForRAM(2<<30) != 512 {
+			t.Fatalf("unexpected defaultBufferSizeKiBForRAM tiers")
+		}
+		zero := int32(0)
+		custom := int32(256)
+		if effectiveBufferSizeKiB(&conf.Conf{BufferSize: &zero}) != -1 {
+			t.Fatalf("expected BufferSize=0 -> -1 (unlimited)")
+		}
+		if effectiveBufferSizeKiB(&conf.Conf{BufferSize: &custom}) != 256 {
+			t.Fatalf("expected explicit BufferSize=256 preserved")
 		}
 	})
 }

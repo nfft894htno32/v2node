@@ -43,6 +43,17 @@ func New(config *conf.Conf) *V2Core {
 	}
 }
 
+func defaultBufferSizeKiBForRAM(mem uint64) int32 {
+	switch {
+	case mem > 0 && mem <= 384<<20:
+		return 32
+	case mem > 0 && mem <= 768<<20:
+		return 128
+	default:
+		return 512
+	}
+}
+
 func effectiveBufferSizeKiB(c *conf.Conf) int32 {
 	if c != nil && c.BufferSize != nil {
 		if *c.BufferSize <= 0 {
@@ -50,15 +61,7 @@ func effectiveBufferSizeKiB(c *conf.Conf) int32 {
 		}
 		return *c.BufferSize
 	}
-	mem := sysmem.TotalBytes()
-	switch {
-	case mem > 0 && mem <= 384<<20:
-		return 16
-	case mem > 0 && mem <= 768<<20:
-		return 32
-	default:
-		return 64
-	}
+	return defaultBufferSizeKiBForRAM(sysmem.TotalBytes())
 }
 
 // ValidateCoreConfig builds and verifies DNS/Outbound/Route configs without binding sockets.

@@ -103,6 +103,10 @@ func (w *Writer) Close() error {
 	return common.Close(w.writer)
 }
 
+func (w *Writer) Interrupt() {
+	common.Interrupt(w.writer)
+}
+
 func (w *Writer) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if w.limiter != nil && !mb.IsEmpty() {
 		if bucket := w.limiter.Get(); bucket != nil {

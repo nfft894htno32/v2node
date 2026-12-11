@@ -67,9 +67,6 @@ func applyRuntimeMemoryTuning(c *conf.Conf) {
 	if c != nil && c.GOGC > 0 {
 		debug.SetGCPercent(c.GOGC)
 		log.Infof("Applied configured GOGC=%d", c.GOGC)
-	} else if os.Getenv("GOGC") == "" && totalMem > 0 && totalMem <= 512<<20 {
-		debug.SetGCPercent(50)
-		log.Info("Auto-tuned GOGC=50 for small-RAM host")
 	}
 }
 

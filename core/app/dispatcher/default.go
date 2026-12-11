@@ -433,11 +433,23 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			}
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
+		if shouldWrapXHTTPDownlink(sessionInbound, destination) {
+			acw := d.newXHTTPDownlinkWriter(outbound.Writer)
+			outbound.Writer = acw
+			defer func() {
+				_ = acw.Close()
+			}()
+		}
 		managedWriter := &ManagedWriter{
 			writer: outbound.Writer,
 			conn:   sessionInbound.Conn,
 		}
 		outbound.Writer = managedWriter
+		defer func() {
+			if managedWriter.manager != nil {
+				managedWriter.manager.RemoveWriter(managedWriter)
+			}
+		}()
 
 		var upBucket, downBucket *rate.DynamicBucket
 		if speedLimiter != nil {
@@ -464,6 +476,12 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			Counter: downcounter,
 			Writer:  outbound.Writer,
 		}
+	} else if shouldWrapXHTTPDownlink(sessionInbound, destination) {
+		acw := d.newXHTTPDownlinkWriter(outbound.Writer)
+		outbound.Writer = acw
+		defer func() {
+			_ = acw.Close()
+		}()
 	}
 
 	if !sniffingRequest.Enabled {

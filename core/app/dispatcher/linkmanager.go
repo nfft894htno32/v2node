@@ -19,8 +19,17 @@ func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (w *ManagedWriter) Close() error {
-	w.manager.RemoveWriter(w)
+	if w.manager != nil {
+		w.manager.RemoveWriter(w)
+	}
 	return common.Close(w.writer)
+}
+
+func (w *ManagedWriter) Interrupt() {
+	if w.manager != nil {
+		w.manager.RemoveWriter(w)
+	}
+	common.Interrupt(w.writer)
 }
 
 type LinkManager struct {
@@ -72,7 +81,7 @@ func (m *LinkManager) CloseAll() {
 	m.mu.Unlock()
 
 	for w, r := range links {
-		common.Close(w.writer)
+		common.Interrupt(w.writer)
 		common.Interrupt(r)
 		if w.conn != nil {
 			_ = w.conn.Close()
