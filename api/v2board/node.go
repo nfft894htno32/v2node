@@ -279,6 +279,9 @@ type TlsSettings struct {
 	PrivateKey       string          `json:"private_key"`
 	Mldsa65Seed      string          `json:"mldsa65Seed"`
 	Xver             FlexUint64      `json:"xver"`
+	// MaxTimeDiff is the maximum allowed clock skew for REALITY handshakes in milliseconds
+	// (matching Xray-core REALITYConfig.MaxTimeDiff). Omitted or 0 uses v2node's safe default (60000ms).
+	MaxTimeDiff      FlexUint64      `json:"max_time_diff"`
 	CertMode         string          `json:"cert_mode"`
 	CertFile         string          `json:"cert_file"`
 	KeyFile          string          `json:"key_file"`
@@ -464,19 +467,32 @@ func intervalToDuration(i any, def time.Duration) time.Duration {
 
 func (t TlsSettings) EffectiveServerNames() []string {
 	if len(t.ServerNames) > 0 {
-		return t.ServerNames
+		out := make([]string, 0, len(t.ServerNames))
+		for _, name := range t.ServerNames {
+			name = strings.TrimSpace(name)
+			if name != "" {
+				out = append(out, name)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
 	}
-	if t.ServerName == "" {
-		return nil
+	if name := strings.TrimSpace(t.ServerName); name != "" {
+		return []string{name}
 	}
-	return []string{t.ServerName}
+	return nil
 }
 
 func (t TlsSettings) EffectiveShortIds() []string {
 	if len(t.ShortIds) > 0 {
-		return t.ShortIds
+		out := make([]string, len(t.ShortIds))
+		for i, sid := range t.ShortIds {
+			out[i] = strings.TrimSpace(sid)
+		}
+		return out
 	}
-	return []string{t.ShortId}
+	return []string{strings.TrimSpace(t.ShortId)}
 }
 
 func (t TlsSettings) PrimaryServerName() string {

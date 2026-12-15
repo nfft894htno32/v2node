@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	stdnet "net"
 	"strconv"
 	"strings"
@@ -22,6 +23,15 @@ import (
 	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/infra/conf"
 	coreConf "github.com/xtls/xray-core/infra/conf"
+)
+
+const (
+	// defaultRealityMaxTimeDiffMs is the fallback REALITY MaxTimeDiff (60s, in milliseconds)
+	// when the panel omits max_time_diff or sends 0. Paired with the SessionId replay cache,
+	// this closes the infinite replay window while tolerating typical client clock skew.
+	defaultRealityMaxTimeDiffMs uint64 = 60000
+	// maxRealityMaxTimeDiffMs prevents uint64->time.Duration(ms) int64 overflow in xray-core.
+	maxRealityMaxTimeDiffMs uint64 = math.MaxInt64 / uint64(time.Millisecond)
 )
 
 type NetworkSettingsProxyProtocol struct {
@@ -661,11 +671,20 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 		v := nodeInfo.Common
 		serverNames := v.TlsSettings.EffectiveServerNames()
 		shortIds := v.TlsSettings.EffectiveShortIds()
-		dest := v.TlsSettings.Dest
+		dest := strings.TrimSpace(v.TlsSettings.Dest)
 		if dest == "" {
 			dest = v.TlsSettings.PrimaryServerName()
 		}
+		if dest == "" {
+			return nil, errors.New("reality dest/server_name is empty")
+		}
 		xver := uint64(v.TlsSettings.Xver)
+		maxTimeDiff := uint64(v.TlsSettings.MaxTimeDiff)
+		if maxTimeDiff == 0 {
+			maxTimeDiff = defaultRealityMaxTimeDiffMs
+		} else if maxTimeDiff > maxRealityMaxTimeDiffMs {
+			return nil, fmt.Errorf("invalid reality max_time_diff: %d ms exceeds maximum supported duration", maxTimeDiff)
+		}
 		d, err := json.Marshal(formatRealityDest(dest, string(v.TlsSettings.ServerPort)))
 		if err != nil {
 			return nil, fmt.Errorf("marshal reality dest error: %s", err)
@@ -675,10 +694,11 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 			Xver:         xver,
 			Show:         false,
 			ServerNames:  serverNames,
-			PrivateKey:   v.TlsSettings.PrivateKey,
+			PrivateKey:   strings.TrimSpace(v.TlsSettings.PrivateKey),
 			MinClientVer: "0.0.0",
+			MaxTimeDiff:  maxTimeDiff,
 			ShortIds:     shortIds,
-			Mldsa65Seed:  v.TlsSettings.Mldsa65Seed,
+			Mldsa65Seed:  strings.TrimSpace(v.TlsSettings.Mldsa65Seed),
 		}
 	default:
 		break

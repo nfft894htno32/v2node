@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/conf"
 	_ "github.com/wyx2685/v2node/core/distro/all"
 	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
+	xrayReality "github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	xtls "github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -573,6 +576,238 @@ func TestXHTTPFlowControlAndBufferDefaults(t *testing.T) {
 		}
 		if effectiveBufferSizeKiB(&conf.Conf{BufferSize: &custom}) != 256 {
 			t.Fatalf("expected explicit BufferSize=256 preserved")
+		}
+	})
+}
+
+func makeTestRealityPrivateKey(t *testing.T) string {
+	t.Helper()
+	var privRaw [32]byte
+	if _, err := rand.Read(privRaw[:]); err != nil {
+		t.Fatalf("rand.Read failed: %v", err)
+	}
+	privRaw[0] &= 248
+	privRaw[31] &= 127
+	privRaw[31] |= 64
+	return base64.RawURLEncoding.EncodeToString(privRaw[:])
+}
+
+func extractBuiltRealityConfig(t *testing.T, built *core.InboundHandlerConfig) *xrayReality.Config {
+	t.Helper()
+	if built == nil || built.ReceiverSettings == nil {
+		t.Fatalf("expected non-nil built ReceiverSettings")
+	}
+	rcInst, err := built.ReceiverSettings.GetInstance()
+	if err != nil {
+		t.Fatalf("ReceiverSettings.GetInstance failed: %v", err)
+	}
+	rc := rcInst.(*proxyman.ReceiverConfig)
+	if rc.StreamSettings == nil || len(rc.StreamSettings.SecuritySettings) == 0 {
+		t.Fatalf("expected StreamSettings.SecuritySettings populated")
+	}
+	secInst, err := rc.StreamSettings.SecuritySettings[0].GetInstance()
+	if err != nil {
+		t.Fatalf("SecuritySettings[0].GetInstance failed: %v", err)
+	}
+	cfg, ok := secInst.(*xrayReality.Config)
+	if !ok {
+		t.Fatalf("expected *xrayReality.Config, got %T", secInst)
+	}
+	return cfg
+}
+
+func TestBuildInboundRealityMaxTimeDiffAndHardening(t *testing.T) {
+	privKey := makeTestRealityPrivateKey(t)
+
+	cases := []struct {
+		name         string
+		extraJSON    string
+		wantProtoMs  uint64
+		wantDuration time.Duration
+	}{
+		{
+			name:         "Omitted_UsesDefault60s",
+			extraJSON:    ``,
+			wantProtoMs:  defaultRealityMaxTimeDiffMs,
+			wantDuration: 60 * time.Second,
+		},
+		{
+			name:         "ZeroNumeric_UsesDefault60s",
+			extraJSON:    `,"max_time_diff":0`,
+			wantProtoMs:  defaultRealityMaxTimeDiffMs,
+			wantDuration: 60 * time.Second,
+		},
+		{
+			name:         "ZeroString_UsesDefault60s",
+			extraJSON:    `,"max_time_diff":"0"`,
+			wantProtoMs:  defaultRealityMaxTimeDiffMs,
+			wantDuration: 60 * time.Second,
+		},
+		{
+			name:         "EmptyString_UsesDefault60s",
+			extraJSON:    `,"max_time_diff":""`,
+			wantProtoMs:  defaultRealityMaxTimeDiffMs,
+			wantDuration: 60 * time.Second,
+		},
+		{
+			name:         "Null_UsesDefault60s",
+			extraJSON:    `,"max_time_diff":null`,
+			wantProtoMs:  defaultRealityMaxTimeDiffMs,
+			wantDuration: 60 * time.Second,
+		},
+		{
+			name:         "ExplicitNumeric_Preserved",
+			extraJSON:    `,"max_time_diff":30000`,
+			wantProtoMs:  30000,
+			wantDuration: 30 * time.Second,
+		},
+		{
+			name:         "ExplicitString_Preserved",
+			extraJSON:    `,"max_time_diff":"120000"`,
+			wantProtoMs:  120000,
+			wantDuration: 120 * time.Second,
+		},
+		{
+			name:         "ExplicitWhitespaceString_Preserved",
+			extraJSON:    `,"max_time_diff":" 45000 "`,
+			wantProtoMs:  45000,
+			wantDuration: 45 * time.Second,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{
+				"protocol":"vless",
+				"listen_ip":"0.0.0.0",
+				"server_port":443,
+				"tls":2,
+				"network":"tcp",
+				"tls_settings":{
+					"dest":"www.example.com",
+					"server_port":"443",
+					"server_names":["www.example.com"],
+					"short_ids":["01234567"],
+					"private_key":"` + privKey + `"
+					` + tc.extraJSON + `
+				}
+			}`
+			var cm panel.CommonNode
+			if err := json.Unmarshal([]byte(raw), &cm); err != nil {
+				t.Fatalf("json.Unmarshal CommonNode failed: %v", err)
+			}
+			node := &panel.NodeInfo{
+				Id:       101,
+				Type:     "vless",
+				Security: panel.Reality,
+				Tag:      "reality-" + tc.name,
+				Common:   &cm,
+			}
+			built, err := buildInbound(node, node.Tag)
+			if err != nil {
+				t.Fatalf("buildInbound failed: %v", err)
+			}
+			rcfg := extractBuiltRealityConfig(t, built)
+			if rcfg.MaxTimeDiff != tc.wantProtoMs {
+				t.Fatalf("protobuf MaxTimeDiff = %d ms, want %d ms", rcfg.MaxTimeDiff, tc.wantProtoMs)
+			}
+			runtimeCfg := rcfg.GetREALITYConfig()
+			if runtimeCfg.MaxTimeDiff != tc.wantDuration {
+				t.Fatalf("runtime reality.Config.MaxTimeDiff = %v, want %v", runtimeCfg.MaxTimeDiff, tc.wantDuration)
+			}
+			if rcfg.Show || runtimeCfg.Show {
+				t.Fatalf("expected Show=false on REALITY config")
+			}
+		})
+	}
+
+	t.Run("OverflowMaxTimeDiff_Rejected", func(t *testing.T) {
+		node := &panel.NodeInfo{
+			Id:       102,
+			Type:     "vless",
+			Security: panel.Reality,
+			Tag:      "reality-overflow",
+			Common: &panel.CommonNode{
+				Protocol:   "vless",
+				ListenIP:   "0.0.0.0",
+				ServerPort: 443,
+				Network:    "tcp",
+				TlsSettings: panel.TlsSettings{
+					Dest:        "www.example.com",
+					ServerPort:  "443",
+					ServerNames: []string{"www.example.com"},
+					ShortIds:    []string{"01234567"},
+					PrivateKey:  privKey,
+					MaxTimeDiff: panel.FlexUint64(maxRealityMaxTimeDiffMs + 1),
+				},
+			},
+		}
+		if _, err := buildInbound(node, node.Tag); err == nil {
+			t.Fatalf("expected overflow max_time_diff to be rejected")
+		}
+	})
+
+	t.Run("ServerNamesAndShortIdsEdgeCases", func(t *testing.T) {
+		// Blank entries in ServerNames must be filtered so empty SNI is never authorized;
+		// whitespace-only Dest falls back to PrimaryServerName; empty ShortId stays backward compatible.
+		node := &panel.NodeInfo{
+			Id:       103,
+			Type:     "vless",
+			Security: panel.Reality,
+			Tag:      "reality-edge-valid",
+			Common: &panel.CommonNode{
+				Protocol:   "vless",
+				ListenIP:   "0.0.0.0",
+				ServerPort: 443,
+				Network:    "tcp",
+				TlsSettings: panel.TlsSettings{
+					Dest:        "   ",
+					ServerPort:  "443",
+					ServerNames: []string{"", "  ", " www.example.com "},
+					PrivateKey:  " " + privKey + " ",
+				},
+			},
+		}
+		built, err := buildInbound(node, node.Tag)
+		if err != nil {
+			t.Fatalf("buildInbound with trimmed ServerNames and empty ShortId failed: %v", err)
+		}
+		rcfg := extractBuiltRealityConfig(t, built)
+		if rcfg.Dest != "www.example.com:443" {
+			t.Fatalf("expected Dest fallback to www.example.com:443, got %q", rcfg.Dest)
+		}
+		if len(rcfg.ServerNames) != 1 || rcfg.ServerNames[0] != "www.example.com" {
+			t.Fatalf("expected sanitized ServerNames=[www.example.com], got %#v", rcfg.ServerNames)
+		}
+		runtimeCfg := rcfg.GetREALITYConfig()
+		if runtimeCfg.ServerNames[""] {
+			t.Fatalf("empty SNI must not be registered in reality.Config.ServerNames")
+		}
+		if !runtimeCfg.ShortIds[[8]byte{}] {
+			t.Fatalf("expected empty ShortId backward compatibility ([8]byte{} allowed)")
+		}
+
+		// All-blank ServerNames must fail closed.
+		badNode := &panel.NodeInfo{
+			Id:       104,
+			Type:     "vless",
+			Security: panel.Reality,
+			Tag:      "reality-edge-empty-sni",
+			Common: &panel.CommonNode{
+				Protocol:   "vless",
+				ListenIP:   "0.0.0.0",
+				ServerPort: 443,
+				Network:    "tcp",
+				TlsSettings: panel.TlsSettings{
+					Dest:        "1.2.3.4:443",
+					ServerNames: []string{"", "   "},
+					ShortIds:    []string{"01234567"},
+					PrivateKey:  privKey,
+				},
+			},
+		}
+		if _, err := buildInbound(badNode, badNode.Tag); err == nil {
+			t.Fatalf("expected all-blank ServerNames to be rejected")
 		}
 	})
 }
