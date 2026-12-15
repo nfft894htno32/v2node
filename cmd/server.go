@@ -203,7 +203,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 }
 
 func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
-	// Pre-flight config load, panel fetch, and router/outbound build BEFORE closing active core.
+	// Pre-flight config load, panel fetch, and router/outbound/inbound build BEFORE closing active core.
 	newConf := conf.New()
 	if err := newConf.LoadFromPath(config); err != nil {
 		return fmt.Errorf("load config failed (keeping active instance): %w", err)
@@ -213,7 +213,7 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 		return fmt.Errorf("fetch panel node info failed (keeping active instance): %w", err)
 	}
 	if err := core.ValidateCoreConfig(newConf, newNodes.NodeInfos); err != nil {
-		return fmt.Errorf("validate core routing/custom config failed (keeping active instance): %w", err)
+		return fmt.Errorf("validate core config failed (keeping active instance): %w", err)
 	}
 
 	var oldReloadCh chan struct{}
@@ -221,11 +221,15 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 		oldReloadCh = (*v2core).ReloadCh
 	}
 
-	if err := (*nodes).Close(); err != nil {
-		log.WithField("err", err).Warn("Close previous nodes warning")
+	if *nodes != nil {
+		if err := (*nodes).Close(); err != nil {
+			log.WithField("err", err).Warn("Close previous nodes warning")
+		}
 	}
-	if err := (*v2core).Close(); err != nil {
-		return err
+	if *v2core != nil {
+		if err := (*v2core).Close(); err != nil {
+			return err
+		}
 	}
 
 	applyLogConfig(newConf.LogConfig)

@@ -187,17 +187,6 @@ func (hs *serverHandshakeStateTLS13) handshake() error {
 		return err
 	}
 	return nil
-
-	if err := hs.readClientCertificate(); err != nil {
-		return err
-	}
-	if err := hs.readClientFinished(); err != nil {
-		return err
-	}
-
-	c.isHandshakeComplete.Store(true)
-
-	return nil
 }
 
 // [REALITY] SECTION END

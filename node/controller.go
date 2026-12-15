@@ -110,6 +110,8 @@ func (c *Controller) Start(x *core.V2Core) error {
 	return nil
 }
 
+var errInboundPreserved = errors.New("previous inbound preserved")
+
 func needsRenewTask(node *panel.NodeInfo) bool {
 	if node == nil || node.Security != panel.Tls || node.Common == nil || node.Common.CertInfo == nil {
 		return false
@@ -122,25 +124,89 @@ func needsRenewTask(node *panel.NodeInfo) bool {
 	}
 }
 
+func (c *Controller) restoreCertStateLocked(info *panel.NodeInfo, prevHash [32]byte, prevHasHash bool) {
+	c.info = info
+	if info != nil && info.Security == panel.Tls {
+		c.recordCertHashLocked()
+		if !c.hasCertHash && prevHasHash {
+			c.certHash = prevHash
+			c.hasCertHash = prevHasHash
+		}
+	} else {
+		c.hasCertHash = false
+	}
+}
+
+func (c *Controller) rollbackInboundLocked(oldInfo *panel.NodeInfo, prevHash [32]byte, prevHasHash bool, needDelNew bool) error {
+	c.restoreCertStateLocked(oldInfo, prevHash, prevHasHash)
+	if oldInfo == nil {
+		return errors.New("previous node info is nil")
+	}
+	if needDelNew {
+		_ = c.server.DelNode(c.tag)
+	}
+	var rbErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+		rbErr = c.server.AddNode(c.tag, oldInfo)
+		if rbErr == nil {
+			break
+		}
+		// Xray-core proxyman.InboundManager registers taggedHandler before handler.Start(),
+		// leaving the tag behind when Start() fails (e.g. port bind error). Clean it up before retry.
+		_ = c.server.DelNode(c.tag)
+	}
+	if rbErr != nil {
+		return fmt.Errorf("re-add previous inbound: %w", rbErr)
+	}
+	if c.limiter != nil {
+		c.limiter.SetNodeType(oldInfo.Type)
+	}
+	if len(c.userList) > 0 {
+		if _, err := c.server.AddUsers(&core.AddUsersParams{
+			Tag:      c.tag,
+			Users:    c.userList,
+			NodeInfo: oldInfo,
+		}); err != nil {
+			return fmt.Errorf("re-add users to previous inbound: %w", err)
+		}
+	}
+	return nil
+}
+
 // reloadInboundLocked must be called with c.mu held. It hot-reloads only this node's inbound handler.
 func (c *Controller) reloadInboundLocked(newInfo *panel.NodeInfo) error {
 	if c.server == nil {
 		return errors.New("core not initialized")
 	}
+	if newInfo == nil {
+		return fmt.Errorf("%w: new node info is nil", errInboundPreserved)
+	}
 	oldInfo := c.info
+	oldCertHash := c.certHash
+	oldHasCertHash := c.hasCertHash
 	c.info = newInfo
 
 	if newInfo.Security == panel.Tls {
 		if err := c.requestCertLocked(); err != nil {
-			c.info = oldInfo
-			return fmt.Errorf("request cert error: %w", err)
+			c.restoreCertStateLocked(oldInfo, oldCertHash, oldHasCertHash)
+			return fmt.Errorf("%w: request cert error: %w", errInboundPreserved, err)
 		}
-	} else {
+	}
+
+	if err := core.ValidateCoreConfig(nil, []*panel.NodeInfo{newInfo}); err != nil {
+		c.restoreCertStateLocked(oldInfo, oldCertHash, oldHasCertHash)
+		return fmt.Errorf("%w: validate updated inbound error: %w", errInboundPreserved, err)
+	}
+
+	if newInfo.Security != panel.Tls {
 		c.hasCertHash = false
 	}
 
 	if err := c.server.DelNode(c.tag); err != nil {
-		c.info = oldInfo
+		c.restoreCertStateLocked(oldInfo, oldCertHash, oldHasCertHash)
 		return fmt.Errorf("del old inbound error: %w", err)
 	}
 
@@ -153,10 +219,14 @@ func (c *Controller) reloadInboundLocked(newInfo *panel.NodeInfo) error {
 		if addErr == nil {
 			break
 		}
+		// Clean up any half-registered handler tag left in Xray-core InboundManager when Start() failed.
+		_ = c.server.DelNode(c.tag)
 	}
 	if addErr != nil {
-		c.info = oldInfo
-		return fmt.Errorf("add updated inbound error: %w", addErr)
+		if rbErr := c.rollbackInboundLocked(oldInfo, oldCertHash, oldHasCertHash, false); rbErr != nil {
+			return fmt.Errorf("add updated inbound error: %w (rollback failed: %v)", addErr, rbErr)
+		}
+		return fmt.Errorf("%w: add updated inbound error: %w (rolled back to previous inbound)", errInboundPreserved, addErr)
 	}
 
 	if c.limiter != nil {
@@ -168,8 +238,10 @@ func (c *Controller) reloadInboundLocked(newInfo *panel.NodeInfo) error {
 			Users:    c.userList,
 			NodeInfo: newInfo,
 		}); err != nil {
-			c.info = oldInfo
-			return fmt.Errorf("re-add users error: %w", err)
+			if rbErr := c.rollbackInboundLocked(oldInfo, oldCertHash, oldHasCertHash, true); rbErr != nil {
+				return fmt.Errorf("re-add users error: %w (rollback failed: %v)", err, rbErr)
+			}
+			return fmt.Errorf("%w: re-add users error: %w (rolled back to previous inbound)", errInboundPreserved, err)
 		}
 	}
 
@@ -221,8 +293,6 @@ func (c *Controller) Close() error {
 
 	c.mu.Lock()
 	canFlush := c.server != nil && c.limiter != nil
-	tag := c.tag
-	srv := c.server
 	c.mu.Unlock()
 
 	if canFlush {
@@ -231,8 +301,17 @@ func (c *Controller) Close() error {
 		cancel()
 	}
 
-	limiter.DeleteLimiter(tag)
-	if srv == nil {
+	c.mu.Lock()
+	tag := c.tag
+	srv := c.server
+	c.server = nil
+	c.limiter = nil
+	c.mu.Unlock()
+
+	if tag != "" {
+		limiter.DeleteLimiter(tag)
+	}
+	if srv == nil || tag == "" {
 		return nil
 	}
 	err := srv.DelNode(tag)

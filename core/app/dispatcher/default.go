@@ -244,9 +244,10 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			return nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
+		sourceIP := extractSourceIP(sessionInbound)
 		uid, speedLimiter, reject := limit.CheckLimit(
 			user.Email,
-			extractSourceIP(sessionInbound),
+			sourceIP,
 			sessionInbound.Source.Network == net.Network_TCP,
 		)
 		if reject {
@@ -261,11 +262,24 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
 		managedWriter := &ManagedWriter{
-			writer: uplinkWriter,
-			conn:   sessionInbound.Conn,
+			writer:         uplinkWriter,
+			downlinkReader: downlinkReader,
+			downlinkWriter: downlinkWriter,
+			conn:           sessionInbound.Conn,
+		}
+		if uid > 0 && sourceIP != "" {
+			lim := limit
+			lim.AcquireConn(uid, sourceIP)
+			managedWriter.onRelease = func() {
+				lim.ReleaseConn(uid, sourceIP)
+			}
 		}
 		d.getOrCreateLinkManager(user.Email, managedWriter, outboundLink.Reader)
 		inboundLink.Writer = managedWriter
+		outboundLink.Writer = &managedDownlinkWriter{
+			writer:  outboundLink.Writer,
+			managed: managedWriter,
+		}
 		if speedLimiter != nil {
 			sessionInbound.CanSpliceCopy = 3
 			inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, speedLimiter.Up)
@@ -284,6 +298,10 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			Counter: downcounter,
 			Writer:  outboundLink.Writer,
 		}
+	}
+
+	if sessionInbound != nil && sessionInbound.CanSpliceCopy == 3 && isSplitHTTPConn(sessionInbound.Conn) && !session.TimeoutOnlyFromContext(ctx) {
+		inboundLink.Reader = d.newXHTTPDownlinkReader(downlinkReader)
 	}
 
 	return inboundLink, outboundLink, limit, nil
@@ -419,9 +437,10 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			return errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
+		sourceIP := extractSourceIP(sessionInbound)
 		uid, speedLimiter, reject := limit.CheckLimit(
 			user.Email,
-			extractSourceIP(sessionInbound),
+			sourceIP,
 			sessionInbound.Source.Network == net.Network_TCP,
 		)
 		if reject {
@@ -444,8 +463,16 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			writer: outbound.Writer,
 			conn:   sessionInbound.Conn,
 		}
+		if uid > 0 && sourceIP != "" {
+			lim := limit
+			lim.AcquireConn(uid, sourceIP)
+			managedWriter.onRelease = func() {
+				lim.ReleaseConn(uid, sourceIP)
+			}
+		}
 		outbound.Writer = managedWriter
 		defer func() {
+			managedWriter.Release()
 			if managedWriter.manager != nil {
 				managedWriter.manager.RemoveWriter(managedWriter)
 			}

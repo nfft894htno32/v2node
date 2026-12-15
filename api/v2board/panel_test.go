@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -238,6 +241,18 @@ func TestParseDNSEnvAndEffectiveShortIds(t *testing.T) {
 	if len(sidsSingle) != 1 || sidsSingle[0] != "abcd" {
 		t.Fatalf("expected ShortId=abcd, got %#v", sidsSingle)
 	}
+	sidsFiltered := (TlsSettings{ShortIds: []string{"01234567", " ", ""}}).EffectiveShortIds()
+	if !reflect.DeepEqual(sidsFiltered, []string{"01234567"}) {
+		t.Fatalf("expected blank entries filtered out of ShortIds, got %#v", sidsFiltered)
+	}
+	sidsFallbackToSingle := (TlsSettings{ShortId: " 89abcdef ", ShortIds: []string{" ", ""}}).EffectiveShortIds()
+	if !reflect.DeepEqual(sidsFallbackToSingle, []string{"89abcdef"}) {
+		t.Fatalf("expected all-blank ShortIds to fall back to trimmed ShortId, got %#v", sidsFallbackToSingle)
+	}
+	sidsAllBlank := (TlsSettings{ShortId: "  ", ShortIds: []string{" ", ""}}).EffectiveShortIds()
+	if !reflect.DeepEqual(sidsAllBlank, []string{""}) {
+		t.Fatalf("expected all-blank ShortIds and ShortId to return [\"\"], got %#v", sidsAllBlank)
+	}
 }
 
 func TestGetUserListNullAndManagedCertContainment(t *testing.T) {
@@ -280,5 +295,205 @@ func TestGetUserListNullAndManagedCertContainment(t *testing.T) {
 	}
 	if filepath.Base(info.Common.CertInfo.CertFile) != "passwd" && !strings.HasSuffix(info.Common.CertInfo.CertFile, ".cer") {
 		t.Fatalf("unexpected fallback cert path: %q", info.Common.CertInfo.CertFile)
+	}
+}
+
+func TestPHPEmptyArraySettingsAndMultiSANUnmarshaling(t *testing.T) {
+	const phpPayload = `{
+		"protocol": "vless",
+		"listen_ip": "0.0.0.0",
+		"server_port": 443,
+		"network": "tcp",
+		"network_settings": [],
+		"tls": 0,
+		"tls_settings": [],
+		"encryption": "none",
+		"encryption_settings": [],
+		"padding_scheme": []
+	}`
+	var direct CommonNode
+	if err := json.Unmarshal([]byte(phpPayload), &direct); err != nil {
+		t.Fatalf("direct json.Unmarshal on PHP [] settings failed: %v", err)
+	}
+	if direct.NetworkSettings != nil {
+		t.Fatalf("expected NetworkSettings normalized to nil for [], got %q", string(direct.NetworkSettings))
+	}
+	if direct.TlsSettings.CertMode != "" || direct.EncryptionSettings.Mode != "" {
+		t.Fatalf("expected zero TlsSettings/EncSettings for [], got tls=%+v enc=%+v", direct.TlsSettings, direct.EncryptionSettings)
+	}
+
+	// Non-empty invalid arrays must still return an error.
+	var bad CommonNode
+	if err := json.Unmarshal([]byte(`{"protocol":"vless","tls_settings":[1,2]}`), &bad); err == nil {
+		t.Fatalf("expected non-empty array in tls_settings to fail unmarshaling")
+	}
+	if err := json.Unmarshal([]byte(`{"protocol":"vless","encryption_settings":["bad"]}`), &bad); err == nil {
+		t.Fatalf("expected non-empty array in encryption_settings to fail unmarshaling")
+	}
+
+	step := 0
+	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		step++
+		if step == 1 {
+			w.Header().Set("ETag", `"php-empty-1"`)
+			_, _ = w.Write([]byte(phpPayload))
+			return
+		}
+		w.Header().Set("ETag", `"multi-san-2"`)
+		_, _ = w.Write([]byte(`{
+			"protocol": "trojan",
+			"listen_ip": "0.0.0.0",
+			"server_port": 443,
+			"tls": 1,
+			"network": "ws",
+			"network_settings": [ ],
+			"tls_settings": {
+				"cert_mode": "dns",
+				"server_names": ["a.example.com", " b.example.com ", ""]
+			},
+			"encryption_settings": null
+		}`))
+	})
+
+	info1, err := c.GetNodeInfo(context.Background())
+	if err != nil {
+		t.Fatalf("GetNodeInfo on PHP [] payload failed: %v", err)
+	}
+	if info1.Common.NetworkSettings != nil {
+		t.Fatalf("expected nil NetworkSettings from GetNodeInfo, got %s", string(info1.Common.NetworkSettings))
+	}
+
+	info2, err := c.GetNodeInfo(context.Background())
+	if err != nil {
+		t.Fatalf("GetNodeInfo step 2 failed: %v", err)
+	}
+	if info2.Common.CertInfo.CertDomain != "a.example.com" {
+		t.Fatalf("expected primary CertDomain=a.example.com, got %q", info2.Common.CertInfo.CertDomain)
+	}
+	wantDomains := []string{"a.example.com", "b.example.com"}
+	if !reflect.DeepEqual(info2.Common.CertInfo.CertDomains, wantDomains) {
+		t.Fatalf("expected CertDomains=%v, got %v", wantDomains, info2.Common.CertInfo.CertDomains)
+	}
+}
+
+func TestGetUserListHTTP200LegacyFallbackConcurrentAndPreconfiguredQuery(t *testing.T) {
+	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		tokens := r.URL.Query()["token"]
+		if len(tokens) > 1 {
+			t.Errorf("duplicate token query param: %v", tokens)
+		}
+		if len(tokens) == 0 || tokens[0] != "secret-node-key" {
+			// Legacy panel returning HTTP 200 JSON error on missing query token
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"fail","message":"token is null"}`))
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/user"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"users":[{"id":9,"uuid":"99999999-9999-9999-9999-999999999999","speed_limit":0,"device_limit":0}]}`))
+		case strings.HasSuffix(r.URL.Path, "/alivelist"):
+			_, _ = w.Write([]byte(`{"alive":{"9":1}}`))
+		case strings.HasSuffix(r.URL.Path, "/push"), strings.HasSuffix(r.URL.Path, "/alive"):
+			_, _ = w.Write([]byte(`{"data":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"protocol":"vless","listen_ip":"0.0.0.0","server_port":443,"tls":0,"tls_settings":[],"network_settings":[],"encryption_settings":[]}`))
+		}
+	})
+
+	// Test HTTP 200 {"status":"fail","message":"token is null"} fallback on GetUserList first,
+	// while racing concurrent API requests to exercise atomic legacyTokenActive under -race.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		users, err := c.GetUserList(context.Background())
+		if err != nil {
+			errs <- err
+			return
+		}
+		if len(users) != 1 || users[0].Id != 9 {
+			errs <- errors.New("unexpected user list after HTTP 200 legacy fallback")
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, err := c.GetUserAlive(context.Background()); err != nil {
+			errs <- err
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, err := c.GetNodeInfo(context.Background()); err != nil {
+			errs <- err
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := c.ReportNodeOnlineUsers(context.Background(), &map[int][]string{9: {"1.1.1.1"}}); err != nil {
+			errs <- err
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent legacy fallback error: %v", err)
+	}
+
+	// Verify LegacyTokenQuery: true sends exactly one token query parameter without duplication.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokens := r.URL.Query()["token"]
+		if len(tokens) != 1 || tokens[0] != "pre-key" {
+			t.Errorf("expected single token=pre-key query param, got %v", tokens)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"alive":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+	retry := 0
+	preClient, err := New(&conf.NodeConfig{
+		APIHost:          srv.URL,
+		NodeID:           3,
+		Key:              "pre-key",
+		RetryCount:       &retry,
+		LegacyTokenQuery: true,
+	})
+	if err != nil {
+		t.Fatalf("New(LegacyTokenQuery=true) failed: %v", err)
+	}
+	if _, err := preClient.GetUserAlive(context.Background()); err != nil {
+		t.Fatalf("GetUserAlive with LegacyTokenQuery=true failed: %v", err)
+	}
+}
+
+func TestReportUserTrafficAccumulatesDuplicateUID(t *testing.T) {
+	var gotPayload map[string][]int64
+	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read push body: %v", err)
+		}
+		if err := json.Unmarshal(raw, &gotPayload); err != nil {
+			t.Errorf("unmarshal push body: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"data":true}`))
+	})
+
+	err := c.ReportUserTraffic(context.Background(), []UserTraffic{
+		{UID: 42, Upload: 1000, Download: 2000},
+		{UID: 7, Upload: 50, Download: 60},
+		{UID: 42, Upload: 350, Download: 650},
+	})
+	if err != nil {
+		t.Fatalf("ReportUserTraffic failed: %v", err)
+	}
+	if !reflect.DeepEqual(gotPayload["42"], []int64{1350, 2650}) {
+		t.Fatalf("expected accumulated UID 42 traffic [1350 2650], got %v", gotPayload["42"])
+	}
+	if !reflect.DeepEqual(gotPayload["7"], []int64{50, 60}) {
+		t.Fatalf("expected UID 7 traffic [50 60], got %v", gotPayload["7"])
 	}
 }

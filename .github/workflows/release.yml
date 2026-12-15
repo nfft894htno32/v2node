@@ -23,7 +23,28 @@ on:
 
 jobs:
 
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout codebase
+        uses: actions/checkout@v5
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.3'
+      - name: Get project dependencies
+        run: |
+          go mod download
+      - name: Vet and test root module
+        run: |
+          GOEXPERIMENT=jsonv2 go vet ./...
+          GOEXPERIMENT=jsonv2 go test -race -count=1 ./...
+      - name: Vet and test third_party/reality
+        run: |
+          (cd third_party/reality && go vet ./... && go test -race -count=1 ./...)
+
   build:
+    needs: test
     strategy:
       matrix:
         # Include amd64 on all platforms.

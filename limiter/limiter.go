@@ -35,7 +35,9 @@ type userOnlineState struct {
 	mu       sync.RWMutex
 	curr     map[string]struct{}
 	prev     map[string]struct{}
+	active   map[string]int
 	newLocal int
+	dead     bool
 }
 
 type Limiter struct {
@@ -103,6 +105,43 @@ func (l *Limiter) SetNodeType(nodetype string) {
 
 func (l *Limiter) SetNodeSpeedLimit(mbps int) {
 	l.nodeLimit.Store(int64(mbps))
+	nowUnix := time.Now().Unix()
+	l.rulesMu.Lock()
+	l.SpeedLimit = mbps
+	l.speedLimiter.Range(func(k, v interface{}) bool {
+		uuid := k.(string)
+		rule, ok := l.rules[uuid]
+		if !ok {
+			if loaded, ok := l.speedLimiter.LoadAndDelete(uuid); ok {
+				loaded.(*rate.UserSpeedLimiter).Clear()
+			}
+			return true
+		}
+		effSpeed := int(rule.speedLimit)
+		if l.dynRules != nil {
+			if dyn, dok := l.dynRules[uuid]; dok {
+				if dyn.expireUnix == 0 || nowUnix < dyn.expireUnix {
+					effSpeed = determineSpeedLimit(effSpeed, int(dyn.speedLimit))
+				} else {
+					delete(l.dynRules, uuid)
+				}
+			}
+		}
+		limitBytes := int64(determineSpeedLimit(mbps, effSpeed)) * 1000000 / 8
+		if limitBytes > 0 {
+			v.(*rate.UserSpeedLimiter).Update(limitBytes)
+		} else if loaded, ok := l.speedLimiter.LoadAndDelete(uuid); ok {
+			loaded.(*rate.UserSpeedLimiter).Clear()
+		}
+		return true
+	})
+	l.rulesMu.Unlock()
+}
+
+func (l *Limiter) clearAndDeleteSpeedLimiter(uuid string) {
+	if v, loaded := l.speedLimiter.LoadAndDelete(uuid); loaded {
+		v.(*rate.UserSpeedLimiter).Clear()
+	}
 }
 
 func (l *Limiter) SetAliveList(m map[int]int) {
@@ -141,7 +180,7 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 		if l.dynRules != nil {
 			delete(l.dynRules, uuid)
 		}
-		l.speedLimiter.Delete(uuid)
+		l.clearAndDeleteSpeedLimiter(uuid)
 		if _, kept := addedUIDs[deleted[i].Id]; !kept {
 			deletedUIDs = append(deletedUIDs, deleted[i].Id)
 		}
@@ -178,7 +217,7 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 				actual.(*rate.UserSpeedLimiter).Update(limitBytes)
 			}
 		} else {
-			l.speedLimiter.Delete(uuid)
+			l.clearAndDeleteSpeedLimiter(uuid)
 		}
 	}
 	for i := range added {
@@ -191,14 +230,19 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 		if l.dynRules != nil {
 			delete(l.dynRules, uuid)
 		}
-		l.speedLimiter.Delete(uuid)
+		l.clearAndDeleteSpeedLimiter(uuid)
 	}
 	l.rulesMu.Unlock()
 
 	if len(deletedUIDs) > 0 {
 		l.onlineMu.Lock()
 		for _, uid := range deletedUIDs {
-			delete(l.online, uid)
+			if st := l.online[uid]; st != nil {
+				st.mu.Lock()
+				st.dead = true
+				st.mu.Unlock()
+				delete(l.online, uid)
+			}
 		}
 		l.onlineMu.Unlock()
 	}
@@ -240,46 +284,122 @@ func (l *Limiter) getOrCreateOnlineState(uid int) *userOnlineState {
 	return st
 }
 
-func (l *Limiter) checkAndTrackIP(uid int, ip string, deviceLimit int) bool {
-	st := l.getOrCreateOnlineState(uid)
-	st.mu.RLock()
-	_, inCurr := st.curr[ip]
-	st.mu.RUnlock()
-	if inCurr {
-		return false
+func (l *Limiter) AcquireConn(uid int, ip string) {
+	if l == nil || uid <= 0 {
+		return
 	}
+	ip = strings.TrimPrefix(ip, "::ffff:")
+	if ip == "" {
+		return
+	}
+	for {
+		st := l.getOrCreateOnlineState(uid)
+		st.mu.Lock()
+		if st.dead {
+			st.mu.Unlock()
+			continue
+		}
+		if st.active == nil {
+			st.active = make(map[string]int, 2)
+		}
+		st.active[ip]++
+		st.mu.Unlock()
+		return
+	}
+}
 
+func (l *Limiter) ReleaseConn(uid int, ip string) {
+	if l == nil || uid <= 0 {
+		return
+	}
+	ip = strings.TrimPrefix(ip, "::ffff:")
+	if ip == "" {
+		return
+	}
+	l.onlineMu.RLock()
+	st := l.online[uid]
+	l.onlineMu.RUnlock()
+	if st == nil {
+		return
+	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
-	if _, ok := st.curr[ip]; ok {
-		return false
-	}
-	if st.curr == nil {
-		st.curr = make(map[string]struct{}, 2)
-	}
-
-	aliveIP := l.getAliveIP(uid)
-	baseCount := aliveIP
-	if len(st.prev) > baseCount {
-		baseCount = len(st.prev)
-	}
-	_, wasPrev := st.prev[ip]
-	if deviceLimit > 0 {
-		if wasPrev {
-			if aliveIP > deviceLimit {
-				return true
-			}
+	if st.active != nil {
+		if cnt := st.active[ip] - 1; cnt > 0 {
+			st.active[ip] = cnt
 		} else {
-			if baseCount+st.newLocal >= deviceLimit {
-				return true
-			}
+			delete(st.active, ip)
 		}
 	}
-	st.curr[ip] = struct{}{}
-	if !wasPrev {
-		st.newLocal++
+	st.mu.Unlock()
+}
+
+func (l *Limiter) checkAndTrackIP(uid int, ip string, deviceLimit int) bool {
+	for {
+		st := l.getOrCreateOnlineState(uid)
+		st.mu.RLock()
+		dead := st.dead
+		_, inCurr := st.curr[ip]
+		inActive := st.active[ip] > 0
+		st.mu.RUnlock()
+		if dead {
+			continue
+		}
+		if inCurr || inActive {
+			return false
+		}
+
+		st.mu.Lock()
+		if st.dead {
+			st.mu.Unlock()
+			continue
+		}
+		if _, ok := st.curr[ip]; ok || st.active[ip] > 0 {
+			st.mu.Unlock()
+			return false
+		}
+		if st.curr == nil {
+			st.curr = make(map[string]struct{}, 2)
+		}
+
+		aliveIP := l.getAliveIP(uid)
+		baseCount := aliveIP
+		if len(st.prev) > baseCount {
+			baseCount = len(st.prev)
+		}
+		extraActive := 0
+		activeNow := len(st.curr)
+		for aip, cnt := range st.active {
+			if cnt <= 0 {
+				continue
+			}
+			if _, inC := st.curr[aip]; !inC {
+				activeNow++
+				if _, inP := st.prev[aip]; !inP {
+					extraActive++
+				}
+			}
+		}
+		_, wasPrev := st.prev[ip]
+		if deviceLimit > 0 {
+			if wasPrev {
+				if aliveIP > deviceLimit || activeNow >= deviceLimit {
+					st.mu.Unlock()
+					return true
+				}
+			} else {
+				if baseCount+st.newLocal+extraActive >= deviceLimit {
+					st.mu.Unlock()
+					return true
+				}
+			}
+		}
+		st.curr[ip] = struct{}{}
+		if !wasPrev {
+			st.newLocal++
+		}
+		st.mu.Unlock()
+		return false
 	}
-	return false
 }
 
 func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (uid int, sl *rate.UserSpeedLimiter, Reject bool) {
@@ -345,6 +465,9 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (uid i
 		}
 		return uid, sl, false
 	}
+	if _, ok := l.speedLimiter.Load(uuid); ok {
+		l.clearAndDeleteSpeedLimiter(uuid)
+	}
 	return uid, nil, false
 }
 
@@ -366,13 +489,26 @@ func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 
 	for _, item := range items {
 		item.st.mu.Lock()
-		for ip := range item.st.curr {
-			onlineUser = append(onlineUser, panel.OnlineUser{UID: item.uid, IP: ip})
+		unionCap := len(item.st.curr) + len(item.st.active)
+		var nextPrev map[string]struct{}
+		if unionCap > 0 {
+			nextPrev = make(map[string]struct{}, unionCap)
+			for ip := range item.st.curr {
+				nextPrev[ip] = struct{}{}
+			}
+			for ip, cnt := range item.st.active {
+				if cnt > 0 {
+					nextPrev[ip] = struct{}{}
+				}
+			}
+			for ip := range nextPrev {
+				onlineUser = append(onlineUser, panel.OnlineUser{UID: item.uid, IP: ip})
+			}
 		}
-		item.st.prev = item.st.curr
+		item.st.prev = nextPrev
 		item.st.curr = nil
 		item.st.newLocal = 0
-		isIdle := len(item.st.prev) == 0
+		isIdle := len(item.st.prev) == 0 && len(item.st.active) == 0
 		item.st.mu.Unlock()
 		if isIdle {
 			idleUIDs = append(idleUIDs, item.uid)
@@ -386,12 +522,13 @@ func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 			if st == nil {
 				continue
 			}
-			st.mu.RLock()
-			idle := len(st.curr) == 0 && len(st.prev) == 0
-			st.mu.RUnlock()
+			st.mu.Lock()
+			idle := len(st.curr) == 0 && len(st.prev) == 0 && len(st.active) == 0
 			if idle {
+				st.dead = true
 				delete(l.online, uid)
 			}
+			st.mu.Unlock()
 		}
 		l.onlineMu.Unlock()
 	}

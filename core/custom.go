@@ -35,6 +35,23 @@ func hasPublicIPv6() bool {
 	return false
 }
 
+func cleanRouteMatches(matches []string) []string {
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		m = strings.TrimSpace(m)
+		if m != "" {
+			out = append(out, m)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func routesSignature(routes []panel.Route) string {
 	var b strings.Builder
 	for _, r := range routes {
@@ -45,7 +62,7 @@ func routesSignature(routes []panel.Route) string {
 		if r.ActionValue != nil {
 			val = *r.ActionValue
 		}
-		_, _ = fmt.Fprintf(&b, "%d\x00%s\x00%s\x00%s\x01", r.Id, r.Action, strings.Join(r.Match, "\x02"), val)
+		_, _ = fmt.Fprintf(&b, "%d\x00%s\x00%s\x00%s\x01", r.Id, r.Action, strings.Join(cleanRouteMatches(r.Match), "\x02"), val)
 	}
 	return b.String()
 }
@@ -90,13 +107,8 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 	}
 
 	domainStrategy := "AsIs"
-	dnsRule, _ := json.Marshal(map[string]interface{}{
-		"port":        "53",
-		"network":     "udp",
-		"outboundTag": "dns_out",
-	})
 	coreRouterConfig := &coreConf.RouterConfig{
-		RuleList:       []json.RawMessage{dnsRule},
+		RuleList:       make([]json.RawMessage, 0),
 		DomainStrategy: &domainStrategy,
 	}
 
@@ -114,18 +126,20 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 				if route.ActionValue == nil || strings.TrimSpace(*route.ActionValue) == "" {
 					continue
 				}
-				dnsKey := *route.ActionValue + "\x00" + strings.Join(route.Match, "\x01")
+				dnsAddr := strings.TrimSpace(*route.ActionValue)
+				cleanedMatch := cleanRouteMatches(route.Match)
+				dnsKey := dnsAddr + "\x00" + strings.Join(cleanedMatch, "\x01")
 				if _, dup := seenDNS[dnsKey]; dup {
 					continue
 				}
 				seenDNS[dnsKey] = struct{}{}
 				server := &coreConf.NameServerConfig{
 					Address: &coreConf.Address{
-						Address: xnet.ParseAddress(*route.ActionValue),
+						Address: xnet.ParseAddress(dnsAddr),
 					},
 				}
-				if len(route.Match) != 0 {
-					server.Domains = route.Match
+				if len(cleanedMatch) != 0 {
+					server.Domains = cleanedMatch
 					server.SkipFallback = true
 					domainDNSServers = append(domainDNSServers, server)
 				} else {
@@ -171,7 +185,8 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 		QueryStrategy: queryStrategy,
 	}
 
-	// Emit router rules strictly in per-group ordered sequence so default_out never shadows block/route.
+	// Emit router rules strictly in per-group ordered sequence FIRST so panel routes, block_port:53,
+	// and transit default_out take precedence over the fallback UDP:53 -> dns_out rule.
 	for _, group := range groups {
 		var inboundTagField interface{}
 		if len(group.tags) == 1 {
@@ -186,44 +201,82 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 			case "dns":
 				continue
 			case "block":
+				matches := cleanRouteMatches(route.Match)
+				if len(matches) == 0 {
+					continue
+				}
 				payload = map[string]interface{}{
 					"inboundTag":  inboundTagField,
-					"domain":      route.Match,
+					"domain":      matches,
 					"outboundTag": "block",
 				}
 			case "block_ip":
+				matches := cleanRouteMatches(route.Match)
+				if len(matches) == 0 {
+					continue
+				}
 				payload = map[string]interface{}{
 					"inboundTag":  inboundTagField,
-					"ip":          route.Match,
+					"ip":          matches,
 					"outboundTag": "block",
 				}
 			case "block_port":
+				matches := cleanRouteMatches(route.Match)
+				if len(matches) == 0 {
+					continue
+				}
 				payload = map[string]interface{}{
 					"inboundTag":  inboundTagField,
-					"port":        strings.Join(route.Match, ","),
+					"port":        strings.Join(matches, ","),
 					"outboundTag": "block",
 				}
 			case "protocol":
+				matches := cleanRouteMatches(route.Match)
+				if len(matches) == 0 {
+					continue
+				}
 				payload = map[string]interface{}{
 					"inboundTag":  inboundTagField,
-					"protocol":    route.Match,
+					"protocol":    matches,
 					"outboundTag": "block",
 				}
 			case "route", "route_ip", "default_out":
+				var matches []string
+				if route.Action != "default_out" {
+					matches = cleanRouteMatches(route.Match)
+					if len(matches) == 0 {
+						continue
+					}
+				}
 				if route.ActionValue == nil {
 					continue
 				}
 				rawOut := strings.TrimSpace(*route.ActionValue)
+				if rawOut == "" {
+					continue
+				}
 				outbound := &coreConf.OutboundDetourConfig{}
 				if err := json.Unmarshal([]byte(rawOut), outbound); err != nil {
 					log.WithFields(log.Fields{"route_id": route.Id, "err": err}).Warn("Skip invalid custom outbound JSON")
 					continue
 				}
+				if err := ensureFreedomSSRFProtection(outbound, route.Action, matches); err != nil {
+					log.WithFields(log.Fields{"route_id": route.Id, "err": err}).Warn("Skip invalid custom freedom outbound settings")
+					continue
+				}
 				if outbound.Tag == "" {
 					outbound.Tag = fmt.Sprintf("custom_out_%d", route.Id)
 				}
-				if existingRaw, exists := outboundJSONByTag[outbound.Tag]; exists && existingRaw != rawOut {
-					outbound.Tag = outbound.Tag + "#" + group.tags[0]
+				effectiveKey := rawOut
+				if outbound.Settings != nil {
+					effectiveKey = rawOut + "\x00" + string(*outbound.Settings)
+				}
+				if existingRaw, exists := outboundJSONByTag[outbound.Tag]; exists && existingRaw != effectiveKey {
+					candidate := outbound.Tag + "#" + group.tags[0]
+					if existingCand, candExists := outboundJSONByTag[candidate]; candExists && existingCand != effectiveKey {
+						candidate = fmt.Sprintf("%s#%d", candidate, route.Id)
+					}
+					outbound.Tag = candidate
 				}
 				if _, exists := outboundJSONByTag[outbound.Tag]; !exists {
 					builtOutbound, err := outbound.Build()
@@ -231,7 +284,7 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 						log.WithFields(log.Fields{"route_id": route.Id, "tag": outbound.Tag, "err": err}).Warn("Skip invalid custom outbound build")
 						continue
 					}
-					outboundJSONByTag[outbound.Tag] = rawOut
+					outboundJSONByTag[outbound.Tag] = effectiveKey
 					coreOutboundConfig = append(coreOutboundConfig, builtOutbound)
 				}
 
@@ -239,13 +292,13 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 				case "route":
 					payload = map[string]interface{}{
 						"inboundTag":  inboundTagField,
-						"domain":      route.Match,
+						"domain":      matches,
 						"outboundTag": outbound.Tag,
 					}
 				case "route_ip":
 					payload = map[string]interface{}{
 						"inboundTag":  inboundTagField,
-						"ip":          route.Match,
+						"ip":          matches,
 						"outboundTag": outbound.Tag,
 					}
 				case "default_out":
@@ -263,6 +316,13 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 			}
 		}
 	}
+
+	dnsRule, _ := json.Marshal(map[string]interface{}{
+		"port":        "53",
+		"network":     "udp",
+		"outboundTag": "dns_out",
+	})
+	coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, dnsRule)
 
 	DnsConfig, err := coreDnsConfig.Build()
 	if err != nil {

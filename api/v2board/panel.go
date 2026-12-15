@@ -2,10 +2,12 @@ package panel
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -23,8 +25,7 @@ type Client struct {
 	nodeEtag          string
 	userEtag          string
 	responseBodyHash  string
-	legacyTokenMu     sync.Mutex
-	legacyTokenActive bool
+	legacyTokenActive atomic.Bool
 }
 
 func New(c *conf.NodeConfig) (*Client, error) {
@@ -55,17 +56,38 @@ func New(c *conf.NodeConfig) (*Client, error) {
 		"node_type": "v2node",
 		"node_id":   strconv.Itoa(c.NodeID),
 	}
-	if c.LegacyTokenQuery && c.Key != "" {
-		params["token"] = c.Key
-	}
 	client.SetQueryParams(params)
-	return &Client{
-		client:            client,
-		Token:             c.Key,
-		APIHost:           c.APIHost,
-		NodeId:            c.NodeID,
-		legacyTokenActive: c.LegacyTokenQuery,
-	}, nil
+	p := &Client{
+		client:  client,
+		Token:   c.Key,
+		APIHost: c.APIHost,
+		NodeId:  c.NodeID,
+	}
+	if c.LegacyTokenQuery && c.Key != "" {
+		p.legacyTokenActive.Store(true)
+	}
+	return p, nil
+}
+
+func (c *Client) newRequest(ctx context.Context) *resty.Request {
+	req := c.client.R().SetContext(ctx)
+	if c.legacyTokenActive.Load() && c.Token != "" {
+		req.SetQueryParam("token", c.Token)
+	}
+	return req
+}
+
+func (c *Client) activateLegacyFallbackForRequest(req *resty.Request) bool {
+	if c.Token == "" {
+		return false
+	}
+	if req != nil && req.QueryParam.Get("token") != "" {
+		return false
+	}
+	if c.legacyTokenActive.CompareAndSwap(false, true) {
+		logrus.WithField("node_id", c.NodeId).Warn("Panel rejected header token auth, falling back to query token parameter")
+	}
+	return c.legacyTokenActive.Load()
 }
 
 func (c *Client) ensureLegacyFallbackIfNeeded(r *resty.Response) bool {
@@ -82,15 +104,7 @@ func (c *Client) ensureLegacyFallbackIfNeeded(r *resty.Response) bool {
 	if !needFallback {
 		return false
 	}
-	c.legacyTokenMu.Lock()
-	defer c.legacyTokenMu.Unlock()
-	if c.legacyTokenActive {
-		return false
-	}
-	c.legacyTokenActive = true
-	c.client.SetQueryParam("token", c.Token)
-	logrus.WithField("node_id", c.NodeId).Warn("Panel rejected header token auth, falling back to query token parameter")
-	return true
+	return c.activateLegacyFallbackForRequest(r.Request)
 }
 
 func truncateBytes(b []byte, maxLen int) string {

@@ -39,6 +39,14 @@ func (n *Node) Start(nodes []conf.NodeConfig, core *core.V2Core) error {
 	for i, node := range nodes {
 		err := n.controllers[i].Start(core)
 		if err != nil {
+			for j := i - 1; j >= 0; j-- {
+				if closeErr := n.controllers[j].Close(); closeErr != nil {
+					log.WithFields(log.Fields{
+						"node_id": nodes[j].NodeID,
+						"err":     closeErr,
+					}).Warn("Close started controller after startup failure failed")
+				}
+			}
 			return fmt.Errorf("start node controller [%s-%d] error: %s",
 				node.APIHost,
 				node.NodeID,

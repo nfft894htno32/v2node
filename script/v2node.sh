@@ -52,27 +52,30 @@ if [ "$(getconf WORD_BIT)" != '32' ] && [ "$(getconf LONG_BIT)" != '64' ] ; then
 fi
 
 # os version
+os_version=""
 if [[ -f /etc/os-release ]]; then
-    os_version=$(awk -F'[= ."]' '/VERSION_ID/{print $3}' /etc/os-release)
+    os_version=$(grep -E '^VERSION_ID=' /etc/os-release | cut -d= -f2 | tr -d '"' | tr -d "'" | cut -d. -f1)
 fi
 if [[ -z "$os_version" && -f /etc/lsb-release ]]; then
-    os_version=$(awk -F'[= ."]+' '/DISTRIB_RELEASE/{print $2}' /etc/lsb-release)
+    os_version=$(grep -E '^DISTRIB_RELEASE=' /etc/lsb-release | cut -d= -f2 | tr -d '"' | tr -d "'" | cut -d. -f1)
 fi
 
-if [[ x"${release}" == x"centos" ]]; then
-    if [[ ${os_version} -le 6 ]]; then
-        echo -e "${red}请使用 CentOS 7 或更高版本的系统！${plain}\n" && exit 1
-    fi
-    if [[ ${os_version} -eq 7 ]]; then
-        echo -e "${red}注意： CentOS 7 无法使用hysteria1/2协议！${plain}\n"
-    fi
-elif [[ x"${release}" == x"ubuntu" ]]; then
-    if [[ ${os_version} -lt 16 ]]; then
-        echo -e "${red}请使用 Ubuntu 16 或更高版本的系统！${plain}\n" && exit 1
-    fi
-elif [[ x"${release}" == x"debian" ]]; then
-    if [[ ${os_version} -lt 8 ]]; then
-        echo -e "${red}请使用 Debian 8 或更高版本的系统！${plain}\n" && exit 1
+if [[ "$os_version" =~ ^[0-9]+$ ]]; then
+    if [[ x"${release}" == x"centos" ]]; then
+        if [[ "$os_version" -le 6 ]]; then
+            echo -e "${red}请使用 CentOS 7 或更高版本的系统！${plain}\n" && exit 1
+        fi
+        if [[ "$os_version" -eq 7 ]]; then
+            echo -e "${red}注意： CentOS 7 无法使用hysteria1/2协议！${plain}\n"
+        fi
+    elif [[ x"${release}" == x"ubuntu" ]]; then
+        if [[ "$os_version" -lt 16 ]]; then
+            echo -e "${red}请使用 Ubuntu 16 或更高版本的系统！${plain}\n" && exit 1
+        fi
+    elif [[ x"${release}" == x"debian" ]]; then
+        if [[ "$os_version" -lt 8 ]]; then
+            echo -e "${red}请使用 Debian 8 或更高版本的系统！${plain}\n" && exit 1
+        fi
     fi
 fi
 
@@ -332,8 +335,7 @@ check_status() {
             return 1
         fi
     else
-        temp=$(systemctl status v2node | grep Active | awk '{print $3}' | cut -d "(" -f2 | cut -d ")" -f1)
-        if [[ x"${temp}" == x"running" ]]; then
+        if systemctl is-active --quiet v2node; then
             return 0
         else
             return 1
@@ -480,6 +482,13 @@ generate_config_file() {
 
 # 放开防火墙端口
 open_ports() {
+    confirm "此操作将关闭 firewalld/ufw 并清空 iptables filter 表规则（保留 nat/mangle 表以免破坏 Docker/WireGuard），确定继续吗?" "n"
+    if [[ $? != 0 ]]; then
+        if [[ $# == 0 ]]; then
+            before_show_menu
+        fi
+        return 0
+    fi
     systemctl stop firewalld.service 2>/dev/null
     systemctl disable firewalld.service 2>/dev/null
     setenforce 0 2>/dev/null
@@ -487,12 +496,13 @@ open_ports() {
     iptables -P INPUT ACCEPT 2>/dev/null
     iptables -P FORWARD ACCEPT 2>/dev/null
     iptables -P OUTPUT ACCEPT 2>/dev/null
-    iptables -t nat -F 2>/dev/null
-    iptables -t mangle -F 2>/dev/null
     iptables -F 2>/dev/null
     iptables -X 2>/dev/null
     netfilter-persistent save 2>/dev/null
     echo -e "${green}放开防火墙端口成功！${plain}"
+    if [[ $# == 0 ]]; then
+        before_show_menu
+    fi
 }
 
 show_usage() {
@@ -576,6 +586,7 @@ if [[ $# > 0 ]]; then
         "enable") check_install 0 && enable 0 ;;
         "disable") check_install 0 && disable 0 ;;
         "log") check_install 0 && show_log 0 ;;
+        "x25519") /usr/local/v2node/v2node x25519 "${@:2}" ;;
         "update") check_install 0 && update 0 $2 ;;
         "config") config $* ;;
         "generate") generate_config_file ;;

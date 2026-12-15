@@ -413,8 +413,11 @@ func TestStage2BInboundAndCustomConfigEdgeCases(t *testing.T) {
 		if len(outbounds) < 4 {
 			t.Fatalf("expected Default/block/dns_out + custom outbound, got %d", len(outbounds))
 		}
-		if len(routerCfg.Rule) != 5 { // udp:53 dns rule + 2 rules for node-a + 2 rules for node-b
+		if len(routerCfg.Rule) != 5 { // 2 rules for node-a + 2 rules for node-b + trailing udp:53 dns_out rule
 			t.Fatalf("expected 5 router rules across separated order groups, got %d", len(routerCfg.Rule))
+		}
+		if routerCfg.Rule[len(routerCfg.Rule)-1].GetTag() != "dns_out" {
+			t.Fatalf("expected fallback UDP:53 -> dns_out to be placed after panel routes, got %q", routerCfg.Rule[len(routerCfg.Rule)-1].GetTag())
 		}
 		if _, err := buildDefaultOutbound(false); err != nil {
 			t.Fatalf("buildDefaultOutbound failed: %v", err)
@@ -673,6 +676,24 @@ func TestBuildInboundRealityMaxTimeDiffAndHardening(t *testing.T) {
 			wantProtoMs:  45000,
 			wantDuration: 45 * time.Second,
 		},
+		{
+			name:         "Sub5000NumericSecondsConfusion_ClampedTo5s",
+			extraJSON:    `,"max_time_diff":60`,
+			wantProtoMs:  minRealityMaxTimeDiffMs,
+			wantDuration: 5 * time.Second,
+		},
+		{
+			name:         "Sub5000String_ClampedTo5s",
+			extraJSON:    `,"max_time_diff":"1000"`,
+			wantProtoMs:  minRealityMaxTimeDiffMs,
+			wantDuration: 5 * time.Second,
+		},
+		{
+			name:         "Exact5000_Preserved",
+			extraJSON:    `,"max_time_diff":5000`,
+			wantProtoMs:  5000,
+			wantDuration: 5 * time.Second,
+		},
 	}
 
 	for _, tc := range cases {
@@ -808,6 +829,44 @@ func TestBuildInboundRealityMaxTimeDiffAndHardening(t *testing.T) {
 		}
 		if _, err := buildInbound(badNode, badNode.Tag); err == nil {
 			t.Fatalf("expected all-blank ServerNames to be rejected")
+		}
+	})
+
+	t.Run("EmptyArrayAndNullNetworkSettings_NormalizedCleanly", func(t *testing.T) {
+		for _, raw := range []json.RawMessage{
+			json.RawMessage(`[]`),
+			json.RawMessage(`[ ]`),
+			json.RawMessage(`null`),
+		} {
+			for _, proto := range []struct {
+				typ string
+				net string
+			}{
+				{"vless", "tcp"},
+				{"vless", "xhttp"},
+				{"vmess", "ws"},
+				{"trojan", "grpc"},
+				{"shadowsocks", "tcp"},
+				{"anytls", "tcp"},
+			} {
+				node := &panel.NodeInfo{
+					Id:       105,
+					Type:     proto.typ,
+					Security: panel.None,
+					Tag:      "empty-arr-" + proto.typ + "-" + proto.net,
+					Common: &panel.CommonNode{
+						Protocol:        proto.typ,
+						ListenIP:        "0.0.0.0",
+						ServerPort:      8443,
+						Network:         proto.net,
+						NetworkSettings: raw,
+						Cipher:          "aes-256-gcm",
+					},
+				}
+				if _, err := buildInbound(node, node.Tag); err != nil {
+					t.Fatalf("buildInbound(%s/%s, raw=%s) failed: %v", proto.typ, proto.net, string(raw), err)
+				}
+			}
 		}
 	})
 }

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/sysmem"
 	"github.com/xtls/xray-core/common/net"
@@ -30,9 +31,23 @@ const (
 	// when the panel omits max_time_diff or sends 0. Paired with the SessionId replay cache,
 	// this closes the infinite replay window while tolerating typical client clock skew.
 	defaultRealityMaxTimeDiffMs uint64 = 60000
+	// minRealityMaxTimeDiffMs guards against seconds-vs-milliseconds unit confusion (e.g. 60 instead of 60000),
+	// since REALITY ClientTime has 1-second resolution and <5000ms risks widespread false rejections.
+	minRealityMaxTimeDiffMs uint64 = 5000
 	// maxRealityMaxTimeDiffMs prevents uint64->time.Duration(ms) int64 overflow in xray-core.
 	maxRealityMaxTimeDiffMs uint64 = math.MaxInt64 / uint64(time.Millisecond)
 )
+
+func normalizeOptionalJSONObject(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
+		return nil
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' && len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0 {
+		return nil
+	}
+	return trimmed
+}
 
 type NetworkSettingsProxyProtocol struct {
 	AcceptProxyProtocol bool `json:"acceptProxyProtocol"`
@@ -426,6 +441,12 @@ func applySplitHTTP3QuicDefaults(sc *coreConf.StreamConfig, mem uint64) {
 }
 
 func unmarshalSplitHTTPSettings(raw json.RawMessage) (*coreConf.SplitHTTPConfig, error) {
+	raw = normalizeOptionalJSONObject(raw)
+	if len(raw) == 0 {
+		cfg := &coreConf.SplitHTTPConfig{}
+		applySplitHTTPPerformanceDefaults(cfg, sysmem.TotalBytes())
+		return cfg, nil
+	}
 	var topMap map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &topMap); err != nil {
 		return nil, fmt.Errorf("unmarshal xhttp settings error: %s", err)
@@ -485,6 +506,7 @@ func applyStreamNetwork(network string, rawSettings json.RawMessage) (*coreConf.
 	if norm == "" {
 		norm = "tcp"
 	}
+	rawSettings = normalizeOptionalJSONObject(rawSettings)
 	if len(rawSettings) == 0 {
 		t := coreConf.TransportProtocol(norm)
 		sc := &coreConf.StreamConfig{Network: &t}
@@ -544,6 +566,12 @@ func applyStreamNetwork(network string, rawSettings json.RawMessage) (*coreConf.
 
 // BuildInbound build Inbound config for different protocol
 func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerConfig, error) {
+	if nodeInfo == nil || nodeInfo.Common == nil {
+		return nil, errors.New("node info or common config is nil")
+	}
+	if nodeInfo.Common.ServerPort <= 0 || nodeInfo.Common.ServerPort > 65535 {
+		return nil, fmt.Errorf("invalid server_port: %d", nodeInfo.Common.ServerPort)
+	}
 	in := &coreConf.InboundDetourConfig{}
 	var err error
 	switch nodeInfo.Type {
@@ -568,9 +596,10 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 		return nil, err
 	}
 	// Set network protocol
-	if len(nodeInfo.Common.NetworkSettings) > 0 {
+	networkSettings := normalizeOptionalJSONObject(nodeInfo.Common.NetworkSettings)
+	if len(networkSettings) > 0 {
 		n := &NetworkSettingsProxyProtocol{}
-		err := json.Unmarshal(nodeInfo.Common.NetworkSettings, n)
+		err := json.Unmarshal(networkSettings, n)
 		if err != nil {
 			return nil, fmt.Errorf("unmarshal network settings error: %s", err)
 		}
@@ -628,10 +657,10 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 		if nodeInfo.Common.CertInfo == nil {
 			return nil, errors.New("the CertInfo is not vail")
 		}
-		switch nodeInfo.Common.CertInfo.CertMode {
+		switch strings.TrimSpace(nodeInfo.Common.CertInfo.CertMode) {
 		case "none", "":
 			break
-		default:
+		case "file", "self", "remote", "dns", "http":
 			if in.StreamSetting == nil {
 				in.StreamSetting = &coreConf.StreamConfig{}
 			}
@@ -662,6 +691,8 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 				}
 				in.StreamSetting.TLSSettings.ECHServerKeys = normalizedECH
 			}
+		default:
+			return nil, fmt.Errorf("unsupported cert_mode: %s", nodeInfo.Common.CertInfo.CertMode)
 		}
 	case panel.Reality:
 		if in.StreamSetting == nil {
@@ -682,6 +713,13 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 		maxTimeDiff := uint64(v.TlsSettings.MaxTimeDiff)
 		if maxTimeDiff == 0 {
 			maxTimeDiff = defaultRealityMaxTimeDiffMs
+		} else if maxTimeDiff < minRealityMaxTimeDiffMs {
+			log.WithFields(log.Fields{
+				"tag":           tag,
+				"configured_ms": maxTimeDiff,
+				"clamped_to_ms": minRealityMaxTimeDiffMs,
+			}).Warn("reality max_time_diff is in milliseconds (<5000ms risks 1s Unix timestamp skew failures); clamping to 5000ms")
+			maxTimeDiff = minRealityMaxTimeDiffMs
 		} else if maxTimeDiff > maxRealityMaxTimeDiffMs {
 			return nil, fmt.Errorf("invalid reality max_time_diff: %d ms exceeds maximum supported duration", maxTimeDiff)
 		}
@@ -749,10 +787,11 @@ func buildVLess(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig)
 		return fmt.Errorf("marshal vless config error: %s", err)
 	}
 	inbound.Settings = (*json.RawMessage)(&s)
-	if len(v.NetworkSettings) == 0 && (v.Network == "" || v.Network == "tcp") {
+	networkSettings := normalizeOptionalJSONObject(v.NetworkSettings)
+	if len(networkSettings) == 0 && (v.Network == "" || v.Network == "tcp") {
 		return nil
 	}
-	sc, err := applyStreamNetwork(v.Network, v.NetworkSettings)
+	sc, err := applyStreamNetwork(v.Network, networkSettings)
 	if err != nil {
 		return err
 	}
@@ -768,10 +807,11 @@ func buildVMess(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig)
 		return fmt.Errorf("marshal vmess settings error: %s", err)
 	}
 	inbound.Settings = (*json.RawMessage)(&s)
-	if len(v.NetworkSettings) == 0 && (v.Network == "" || v.Network == "tcp") {
+	networkSettings := normalizeOptionalJSONObject(v.NetworkSettings)
+	if len(networkSettings) == 0 && (v.Network == "" || v.Network == "tcp") {
 		return nil
 	}
-	sc, err := applyStreamNetwork(v.Network, v.NetworkSettings)
+	sc, err := applyStreamNetwork(v.Network, networkSettings)
 	if err != nil {
 		return err
 	}
@@ -832,9 +872,10 @@ func buildShadowsocks(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourC
 	// Default: support both tcp and udp
 	settings.NetworkList = &coreConf.NetworkList{"tcp", "udp"}
 	// Only set StreamSetting when NetworkSettings is configured
-	if len(s.NetworkSettings) != 0 {
+	networkSettings := normalizeOptionalJSONObject(s.NetworkSettings)
+	if len(networkSettings) != 0 {
 		shttp := &ShadowsocksHTTPNetworkSettings{}
-		err := json.Unmarshal(s.NetworkSettings, shttp)
+		err := json.Unmarshal(networkSettings, shttp)
 		if err != nil {
 			return fmt.Errorf("unmarshal shadowsocks settings error: %s", err)
 		}

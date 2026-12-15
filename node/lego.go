@@ -311,10 +311,31 @@ func (l *Lego) SetProvider() error {
 	return l.setProviderLocked()
 }
 
-func (l *Lego) CreateCert() (err error) {
-	request := certificate.ObtainRequest{
-		Domains: []string{l.config.CertDomain},
+func (l *Lego) primaryDomain() string {
+	if domains := effectiveCertDomains(l.config); len(domains) > 0 {
+		return domains[0]
+	}
+	if l.config != nil {
+		return strings.TrimSpace(l.config.CertDomain)
+	}
+	return ""
+}
+
+func (l *Lego) obtainRequest() (certificate.ObtainRequest, error) {
+	domains := effectiveCertDomains(l.config)
+	if len(domains) == 0 {
+		return certificate.ObtainRequest{}, errors.New("certificate domain is empty")
+	}
+	return certificate.ObtainRequest{
+		Domains: domains,
 		Bundle:  true,
+	}, nil
+}
+
+func (l *Lego) CreateCert() (err error) {
+	request, err := l.obtainRequest()
+	if err != nil {
+		return err
 	}
 	certificates, err := l.client.Certificate.Obtain(request)
 	if err != nil {
@@ -340,7 +361,7 @@ func (l *Lego) RenewCert() (bool, error) {
 		return false, nil
 	}
 	res, err := l.client.Certificate.Renew(certificate.Resource{
-		Domain:      l.config.CertDomain,
+		Domain:      l.primaryDomain(),
 		Certificate: fileBytes,
 	}, true, false, "")
 	if err != nil {
@@ -365,7 +386,7 @@ func (l *Lego) CheckCert(file []byte) (bool, error) {
 	return true, nil
 }
 func (l *Lego) parseParams(p string) string {
-	r := strings.NewReplacer("{domain}", l.config.CertDomain,
+	r := strings.NewReplacer("{domain}", l.primaryDomain(),
 		"{email}", l.config.Email)
 	return r.Replace(p)
 }

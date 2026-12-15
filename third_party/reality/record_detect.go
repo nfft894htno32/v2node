@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math"
 	"net"
@@ -35,7 +36,17 @@ var (
 	detectNow                       = time.Now
 )
 
-const maxPostHandshakeDetectBytes = 64 * 1024
+const (
+	maxPostHandshakeDetectBytes = 64 * 1024
+	maxPostHandshakeRecords     = 8
+	maxConcurrentDetectProbes   = 4
+	maxConcurrentCCSProbes      = 2
+)
+
+var (
+	detectProbeSem    = make(chan struct{}, maxConcurrentDetectProbes)
+	detectCCSProbeSem = make(chan struct{}, maxConcurrentCCSProbes)
+)
 
 type detectEntry struct {
 	mu          sync.Mutex
@@ -164,6 +175,23 @@ func runDetectProbe(entry *detectEntry, probeCfg detectProbeConfig, key, sni str
 		ccsOK atomic.Bool
 	)
 
+	markNSTReady := func() {
+		entry.mu.Lock()
+		if !entry.lensValid {
+			if _, exists := GlobalPostHandshakeRecordsLens.Load(key); !exists {
+				GlobalPostHandshakeRecordsLens.Store(key, []int{})
+			}
+		}
+		if !nstOK.Load() {
+			entry.lastFailed = true
+		}
+		if !entry.readyClosed {
+			entry.readyClosed = true
+			close(entry.readyCh)
+		}
+		entry.mu.Unlock()
+	}
+
 	defer func() {
 		entry.mu.Lock()
 		if !entry.lensValid {
@@ -186,6 +214,7 @@ func runDetectProbe(entry *detectEntry, probeCfg detectProbeConfig, key, sni str
 
 	go func() {
 		defer wg.Done()
+		defer markNSTReady()
 		lens, ok := probePostHandshakeRecords(probeCfg, key, sni, alpn)
 		if ok {
 			nstOK.Store(true)
@@ -215,6 +244,9 @@ func runDetectProbe(entry *detectEntry, probeCfg detectProbeConfig, key, sni str
 }
 
 func probePostHandshakeRecords(probeCfg detectProbeConfig, key, sni string, alpn int) ([]int, bool) {
+	detectProbeSem <- struct{}{}
+	defer func() { <-detectProbeSem }()
+
 	dialCtx, cancel := context.WithTimeout(context.Background(), detectDialTimeout)
 	target, err := detectDial(dialCtx, probeCfg.dialContext, probeCfg.netType, probeCfg.dest)
 	cancel()
@@ -262,6 +294,11 @@ func probePostHandshakeRecords(probeCfg detectProbeConfig, key, sni string, alpn
 }
 
 func probeMaxCCS(probeCfg detectProbeConfig, key, sni string, alpn int) (int, bool) {
+	detectCCSProbeSem <- struct{}{}
+	defer func() { <-detectCCSProbeSem }()
+	detectProbeSem <- struct{}{}
+	defer func() { <-detectProbeSem }()
+
 	dialCtx, cancel := context.WithTimeout(context.Background(), detectDialTimeout)
 	target, err := detectDial(dialCtx, probeCfg.dialContext, probeCfg.netType, probeCfg.dest)
 	cancel()
@@ -432,7 +469,7 @@ func (c *PostHandshakeRecordDetectConn) Read(b []byte) (n int, err error) {
 	_ = c.Conn.SetReadDeadline(time.Time{})
 
 	postHandshakeRecordsLens := []int{}
-	for {
+	for len(postHandshakeRecordsLens) < maxPostHandshakeRecords {
 		if len(data) >= 5 && bytes.Equal(data[:3], []byte{23, 3, 3}) {
 			length := int(binary.BigEndian.Uint16(data[3:5])) + 5
 			// illegal data
@@ -461,35 +498,52 @@ type CCSDetectConn struct {
 	net.Conn
 	Key      string
 	probed   bool
+	stopping atomic.Bool
 	onResult func(int)
 }
 
 func (c *CCSDetectConn) Write(b []byte) (n int, err error) {
 	if !c.probed && len(b) >= 3 && bytes.Equal(b[:3], []byte{20, 3, 3}) {
 		c.probed = true
+		c.stopping.Store(false)
 		probeWait := detectCCSProbeWait
 		if probeWait <= 0 {
 			probeWait = time.Second
 		}
 		alertCh := make(chan struct{})
+		var alertOnce sync.Once
+		signalAlert := func() {
+			alertOnce.Do(func() {
+				close(alertCh)
+			})
+		}
 		readerDone := make(chan struct{})
 		_ = c.Conn.SetReadDeadline(time.Now().Add(4*probeWait + 2*time.Second))
 		go func() {
 			defer close(readerDone)
-			defer close(alertCh)
 			buf := make([]byte, 512)
 			for {
 				rn, rerr := c.Conn.Read(buf)
-				if rerr != nil {
+				if c.stopping.Load() {
 					return
 				}
 				if rn > 0 && buf[0] == 0x15 {
+					signalAlert()
+					return
+				}
+				if rerr != nil {
+					var netErr net.Error
+					if errors.As(rerr, &netErr) && netErr.Timeout() {
+						return
+					}
+					signalAlert()
 					return
 				}
 			}
 		}()
 
 		stopReader := func() {
+			c.stopping.Store(true)
 			_ = c.Conn.SetReadDeadline(time.Now())
 			<-readerDone
 			_ = c.Conn.SetReadDeadline(time.Time{})

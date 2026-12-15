@@ -3,6 +3,7 @@ package node
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -173,5 +174,112 @@ func TestGenerateSelfSslCertificateUsesRSAPEMHeader(t *testing.T) {
 	}
 	if !strings.Contains(string(keyPEM), "BEGIN RSA PRIVATE KEY") {
 		t.Fatalf("expected RSA PRIVATE KEY header, got:\n%s", string(keyPEM))
+	}
+}
+
+func TestCheckCertFileUpdatedSkipsMismatchedHalfWrittenPair(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "node.cer")
+	keyPath := filepath.Join(dir, "node.key")
+	certV1, keyV1 := makePEMPairForDomain(t, "v1.example.com")
+	certV2, keyV2 := makePEMPairForDomain(t, "v2.example.com")
+
+	if err := os.WriteFile(certPath, []byte(certV1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte(keyV1), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := &Controller{
+		tag: "test-cert-race",
+		info: &panel.NodeInfo{
+			Security: panel.Tls,
+			Common: &panel.CommonNode{
+				CertInfo: &panel.CertInfo{
+					CertMode: "file",
+					CertFile: certPath,
+					KeyFile:  keyPath,
+				},
+			},
+		},
+	}
+	ctrl.recordCertHashLocked()
+	if ctrl.checkCertFileUpdatedLocked() {
+		t.Fatalf("expected no update when cert/key on disk have not changed")
+	}
+
+	// Simulate mid-update race: certPath already replaced with certV2, keyPath still holds keyV1.
+	if err := os.WriteFile(certPath, []byte(certV2), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if ctrl.checkCertFileUpdatedLocked() {
+		t.Fatalf("expected checkCertFileUpdatedLocked to reject mismatched certV2+keyV1 pair")
+	}
+
+	// Now keyV2 lands on disk; because certHash was NOT prematurely updated, next check detects & validates it.
+	if err := os.WriteFile(keyPath, []byte(keyV2), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !ctrl.checkCertFileUpdatedLocked() {
+		t.Fatalf("expected checkCertFileUpdatedLocked to return true once matching keyV2 landed")
+	}
+	if ctrl.checkCertFileUpdatedLocked() {
+		t.Fatalf("expected subsequent check with unchanged certV2+keyV2 to return false")
+	}
+}
+
+func TestMultiDomainSANValidationSelfSignAndLegoObtainRequest(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "multi.cer")
+	keyPath := filepath.Join(dir, "multi.key")
+
+	ctrl := &Controller{
+		info: &panel.NodeInfo{
+			Security: panel.Tls,
+			Common: &panel.CommonNode{
+				CertInfo: &panel.CertInfo{
+					CertMode:    "self",
+					CertDomain:  "a.example.com",
+					CertDomains: []string{"a.example.com", "b.example.com"},
+					CertFile:    certPath,
+					KeyFile:     keyPath,
+				},
+			},
+		},
+	}
+	if err := ctrl.requestCert(); err != nil {
+		t.Fatalf("multi-SAN self cert generation failed: %v", err)
+	}
+	if !isExistingCertValidForDomain(certPath, keyPath, "a.example.com", "b.example.com") {
+		t.Fatalf("expected self cert to contain both a.example.com and b.example.com SANs")
+	}
+	if isExistingCertValidForDomain(certPath, keyPath, "a.example.com", "b.example.com", "c.example.com") {
+		t.Fatalf("expected self cert NOT to validate missing SAN c.example.com")
+	}
+
+	// Adding a third SAN must regenerate the self-signed certificate so all 3 SANs are covered.
+	ctrl.info.Common.CertInfo.CertDomains = []string{"a.example.com", "b.example.com", "c.example.com"}
+	if err := ctrl.requestCert(); err != nil {
+		t.Fatalf("multi-SAN regeneration failed: %v", err)
+	}
+	if !isExistingCertValidForDomain(certPath, keyPath, "a.example.com", "b.example.com", "c.example.com") {
+		t.Fatalf("expected regenerated cert to cover all 3 SANs")
+	}
+
+	// Verify Lego.obtainRequest populates ObtainRequest.Domains with all deduplicated SANs.
+	l := &Lego{
+		config: &panel.CertInfo{
+			CertDomain:  "a.example.com",
+			CertDomains: []string{"a.example.com", " b.example.com ", "A.EXAMPLE.COM", "c.example.com"},
+		},
+	}
+	req, err := l.obtainRequest()
+	if err != nil {
+		t.Fatalf("Lego.obtainRequest failed: %v", err)
+	}
+	want := []string{"a.example.com", "b.example.com", "c.example.com"}
+	if !reflect.DeepEqual(req.Domains, want) {
+		t.Fatalf("expected Lego ObtainRequest.Domains=%v, got %v", want, req.Domains)
 	}
 }

@@ -255,6 +255,34 @@ type CommonNode struct {
 	Ignore_Client_Bandwidth bool   `json:"ignore_client_bandwidth"`
 }
 
+func isEmptyJSONArrayOrNull(trimmed []byte) bool {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	if trimmed[0] == '[' {
+		inner := bytes.TrimSpace(trimmed[1:])
+		return len(inner) == 1 && inner[0] == ']'
+	}
+	return false
+}
+
+func (c *CommonNode) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	type commonNodeAlias CommonNode
+	alias := commonNodeAlias(*c)
+	if err := json.Unmarshal(trimmed, &alias); err != nil {
+		return err
+	}
+	if isEmptyJSONArrayOrNull(bytes.TrimSpace(alias.NetworkSettings)) {
+		alias.NetworkSettings = nil
+	}
+	*c = CommonNode(alias)
+	return nil
+}
+
 type Route struct {
 	Id          int      `json:"id"`
 	Match       []string `json:"match"`
@@ -295,6 +323,21 @@ type TlsSettings struct {
 	EchKey           string          `json:"ech_key"`
 }
 
+func (t *TlsSettings) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if isEmptyJSONArrayOrNull(trimmed) {
+		*t = TlsSettings{}
+		return nil
+	}
+	type tlsSettingsAlias TlsSettings
+	var alias tlsSettingsAlias
+	if err := json.Unmarshal(trimmed, &alias); err != nil {
+		return err
+	}
+	*t = TlsSettings(alias)
+	return nil
+}
+
 type CertInfo struct {
 	CertMode         string
 	CertFile         string
@@ -303,6 +346,7 @@ type CertInfo struct {
 	TlsKey           string
 	Email            string
 	CertDomain       string
+	CertDomains      []string
 	DNSEnv           map[string]string
 	Provider         string
 	RejectUnknownSni bool
@@ -315,6 +359,21 @@ type EncSettings struct {
 	PrivateKey    string `json:"private_key"`
 }
 
+func (e *EncSettings) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if isEmptyJSONArrayOrNull(trimmed) {
+		*e = EncSettings{}
+		return nil
+	}
+	type encSettingsAlias EncSettings
+	var alias encSettingsAlias
+	if err := json.Unmarshal(trimmed, &alias); err != nil {
+		return err
+	}
+	*e = EncSettings(alias)
+	return nil
+}
+
 func (c *Client) GetNodeInfo(ctx context.Context) (*NodeInfo, error) {
 	const path = "/api/v2/server/config"
 
@@ -324,8 +383,7 @@ func (c *Client) GetNodeInfo(ctx context.Context) (*NodeInfo, error) {
 		prevHash := c.responseBodyHash
 		c.stateMu.Unlock()
 
-		req := c.client.R().
-			SetContext(ctx).
+		req := c.newRequest(ctx).
 			ForceContentType("application/json")
 		if etag != "" {
 			req.SetHeader("If-None-Match", etag)
@@ -415,6 +473,7 @@ func (c *Client) GetNodeInfo(ctx context.Context) (*NodeInfo, error) {
 			KeyFile:          kf,
 			Email:            "node@v2board.com",
 			CertDomain:       cm.TlsSettings.PrimaryServerName(),
+			CertDomains:      cm.TlsSettings.EffectiveServerNames(),
 			DNSEnv:           make(map[string]string),
 			Provider:         strings.TrimSpace(cm.TlsSettings.Provider),
 			RejectUnknownSni: cm.TlsSettings.RejectUnknownSni.IsTruthy(),
@@ -486,13 +545,21 @@ func (t TlsSettings) EffectiveServerNames() []string {
 
 func (t TlsSettings) EffectiveShortIds() []string {
 	if len(t.ShortIds) > 0 {
-		out := make([]string, len(t.ShortIds))
-		for i, sid := range t.ShortIds {
-			out[i] = strings.TrimSpace(sid)
+		out := make([]string, 0, len(t.ShortIds))
+		for _, sid := range t.ShortIds {
+			sid = strings.TrimSpace(sid)
+			if sid != "" {
+				out = append(out, sid)
+			}
 		}
-		return out
+		if len(out) > 0 {
+			return out
+		}
 	}
-	return []string{strings.TrimSpace(t.ShortId)}
+	if sid := strings.TrimSpace(t.ShortId); sid != "" {
+		return []string{sid}
+	}
+	return []string{""}
 }
 
 func (t TlsSettings) PrimaryServerName() string {

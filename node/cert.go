@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,7 +40,35 @@ func validateCertPath(p string) error {
 	return nil
 }
 
-func isExistingCertValidForDomain(certPath, keyPath, domain string) bool {
+func sanitizeCertDomains(domains ...string) []string {
+	out := make([]string, 0, len(domains))
+	seen := make(map[string]struct{}, len(domains))
+	for _, d := range domains {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		key := strings.ToLower(d)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, d)
+	}
+	return out
+}
+
+func effectiveCertDomains(cert *panel.CertInfo) []string {
+	if cert == nil {
+		return nil
+	}
+	if domains := sanitizeCertDomains(cert.CertDomains...); len(domains) > 0 {
+		return domains
+	}
+	return sanitizeCertDomains(cert.CertDomain)
+}
+
+func isExistingCertValidForDomain(certPath, keyPath string, domains ...string) bool {
 	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil || len(pair.Certificate) == 0 {
 		return false
@@ -51,8 +80,7 @@ func isExistingCertValidForDomain(certPath, keyPath, domain string) bool {
 	if time.Now().Add(5 * time.Minute).After(leaf.NotAfter) {
 		return false
 	}
-	domain = strings.TrimSpace(domain)
-	if domain != "" {
+	for _, domain := range sanitizeCertDomains(domains...) {
 		if err := leaf.VerifyHostname(domain); err != nil {
 			return false
 		}
@@ -111,6 +139,13 @@ func (c *Controller) checkCertFileUpdatedLocked() bool {
 		return false
 	}
 	if !c.hasCertHash || sum != c.certHash {
+		if _, err := tls.LoadX509KeyPair(cert.CertFile, cert.KeyFile); err != nil {
+			log.WithFields(log.Fields{
+				"tag": c.tag,
+				"err": err,
+			}).Debug("Skipping certificate reload until cert/key pair matches on disk")
+			return false
+		}
 		c.certHash = sum
 		c.hasCertHash = true
 		return true
@@ -124,6 +159,10 @@ func (c *Controller) reloadCertInboundLocked() {
 	}
 	c.recordCertHashLocked()
 	if err := c.reloadInboundLocked(c.info); err != nil {
+		if errors.Is(err, errInboundPreserved) {
+			log.WithFields(log.Fields{"tag": c.tag, "err": err}).Error("Hot reload cert inbound failed; keeping previous inbound active")
+			return
+		}
 		log.WithFields(log.Fields{"tag": c.tag, "err": err}).Warn("Hot reload cert inbound failed, requesting full reload")
 		c.triggerFullReload()
 	}
@@ -176,7 +215,8 @@ func (c *Controller) requestCertLocked() error {
 		if err := validateCertPath(cert.KeyFile); err != nil {
 			return err
 		}
-		if isExistingCertValidForDomain(cert.CertFile, cert.KeyFile, cert.CertDomain) {
+		domains := effectiveCertDomains(cert)
+		if isExistingCertValidForDomain(cert.CertFile, cert.KeyFile, domains...) {
 			c.recordCertHashLocked()
 			return nil
 		}
@@ -190,11 +230,18 @@ func (c *Controller) requestCertLocked() error {
 		if err := validateCertPath(cert.KeyFile); err != nil {
 			return err
 		}
-		if isExistingCertValidForDomain(cert.CertFile, cert.KeyFile, cert.CertDomain) {
+		domains := effectiveCertDomains(cert)
+		if isExistingCertValidForDomain(cert.CertFile, cert.KeyFile, domains...) {
 			c.recordCertHashLocked()
 			return nil
 		}
-		if err := generateSelfSslCertificate(cert.CertDomain, cert.CertFile, cert.KeyFile); err != nil {
+		var primary string
+		var extra []string
+		if len(domains) > 0 {
+			primary = domains[0]
+			extra = domains[1:]
+		}
+		if err := generateSelfSslCertificate(primary, cert.CertFile, cert.KeyFile, extra...); err != nil {
 			return fmt.Errorf("generate self cert error: %s", err)
 		}
 	case "remote":
@@ -239,9 +286,10 @@ func (c *Controller) requestCert() error {
 	return c.requestCertLocked()
 }
 
-func generateSelfSslCertificate(domain, certPath, keyPath string) error {
-	if domain == "" {
-		domain = "localhost"
+func generateSelfSslCertificate(domain, certPath, keyPath string, extraDomains ...string) error {
+	domains := sanitizeCertDomains(append([]string{domain}, extraDomains...)...)
+	if len(domains) == 0 {
+		domains = []string{"localhost"}
 	}
 	if err := validateCertPath(certPath); err != nil {
 		return err
@@ -258,13 +306,23 @@ func generateSelfSslCertificate(domain, certPath, keyPath string) error {
 	if err != nil {
 		serialNumber = big.NewInt(time.Now().UnixNano())
 	}
+	var dnsNames []string
+	var ipAddrs []net.IP
+	for _, d := range domains {
+		if ip := net.ParseIP(d); ip != nil {
+			ipAddrs = append(ipAddrs, ip)
+		} else {
+			dnsNames = append(dnsNames, d)
+		}
+	}
 	tmpl := &x509.Certificate{
 		Version:      3,
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
-			CommonName: domain,
+			CommonName: domains[0],
 		},
-		DNSNames:              []string{domain},
+		DNSNames:              dnsNames,
+		IPAddresses:           ipAddrs,
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},

@@ -613,8 +613,17 @@ type Config struct {
 	// DisableAntiReplay disables ClientHello SessionId anti-replay protection
 	// (intended only for specialized tests).
 	DisableAntiReplay bool
-	// HandshakeTimeout limits readClientHello and readClientFinished during
-	// REALITY server handshakes. Defaults to 8s when <= 0.
+	// DialTimeout limits outbound dialContext calls to Dest during REALITY
+	// server handshakes. Defaults to 5s when <= 0.
+	DialTimeout time.Duration
+	// PreAuthHandshakeTimeout limits the unauthenticated readClientHello phase
+	// so passive fallback mirrors Dest's natural idle close without exposing an
+	// 8s active-probing timing distinguisher, while still preventing infinite
+	// socket leaks if Dest never closes. Defaults to 60s when <= 0.
+	PreAuthHandshakeTimeout time.Duration
+	// HandshakeTimeout limits authenticated REALITY post-ClientHello handshake
+	// reads and writes (server flight, ClientFinished, and fake NST records).
+	// Defaults to 8s when <= 0.
 	HandshakeTimeout time.Duration
 	// EnableDynamicRecordSizing re-enables Go's 1208*(pkt+1) dynamic TLS record
 	// sizing on REALITY server connections. Disabled by default to eliminate
@@ -1079,6 +1088,8 @@ func (c *Config) Clone() *Config {
 		LimitFallbackDownload:     c.LimitFallbackDownload,
 		ReplayCache:               c.ReplayCache,
 		DisableAntiReplay:         c.DisableAntiReplay,
+		DialTimeout:               c.DialTimeout,
+		PreAuthHandshakeTimeout:   c.PreAuthHandshakeTimeout,
 		HandshakeTimeout:          c.HandshakeTimeout,
 		EnableDynamicRecordSizing: c.EnableDynamicRecordSizing,
 		// [REALITY] SECTION END

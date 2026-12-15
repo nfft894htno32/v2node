@@ -68,8 +68,7 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		etag := c.userEtag
 		c.stateMu.Unlock()
 
-		req := c.client.R().
-			SetContext(ctx).
+		req := c.newRequest(ctx).
 			SetHeader("X-Response-Format", "msgpack").
 			SetDoNotParseResponse(true)
 		if etag != "" {
@@ -115,15 +114,54 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 			}
 		} else {
 			dec := jsontext.NewDecoder(r.RawResponse.Body)
-			for {
-				tok, err := dec.ReadToken()
+			openTok, err := dec.ReadToken()
+			if err != nil {
+				_ = r.RawResponse.Body.Close()
+				return nil, fmt.Errorf("decode user list error: %w", err)
+			}
+			if openTok.Kind() != '{' {
+				_ = r.RawResponse.Body.Close()
+				return nil, fmt.Errorf("decode user list error: expected JSON object")
+			}
+			foundUsers := false
+			sawTokenNull := false
+			var panelMsg string
+			for dec.PeekKind() != '}' {
+				keyTok, err := dec.ReadToken()
 				if err != nil {
 					_ = r.RawResponse.Body.Close()
 					return nil, fmt.Errorf("decode user list error: %w", err)
 				}
-				if dec.StackDepth() == 1 && tok.Kind() == '"' && tok.String() == "users" {
+				key := keyTok.String()
+				if key == "users" {
+					foundUsers = true
 					break
 				}
+				val, err := dec.ReadValue()
+				if err != nil {
+					_ = r.RawResponse.Body.Close()
+					return nil, fmt.Errorf("decode user list error: %w", err)
+				}
+				if bytes.Contains(val, []byte("token is null")) {
+					sawTokenNull = true
+				}
+				if key == "message" || key == "error" {
+					var s string
+					if stdjson.Unmarshal(val, &s) == nil && s != "" {
+						panelMsg = s
+					}
+				}
+			}
+			if !foundUsers {
+				_, _ = io.Copy(io.Discard, io.LimitReader(r.RawResponse.Body, 4096))
+				_ = r.RawResponse.Body.Close()
+				if sawTokenNull && c.activateLegacyFallbackForRequest(r.Request) {
+					continue
+				}
+				if panelMsg != "" {
+					return nil, fmt.Errorf("decode user list error: panel rejected request: %s", panelMsg)
+				}
+				return nil, fmt.Errorf(`decode user list error: missing "users" field`)
 			}
 			tok, err := dec.ReadToken()
 			if err != nil {
@@ -173,8 +211,7 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 	const path = "/api/v1/server/UniProxy/alivelist"
 
 	for attempt := 0; attempt < 2; attempt++ {
-		r, err := c.client.R().
-			SetContext(ctx).
+		r, err := c.newRequest(ctx).
 			ForceContentType("application/json").
 			Get(path)
 		if err != nil {
@@ -238,12 +275,17 @@ func checkPanelWriteResponse(body []byte) error {
 func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
 	data := make(map[int][]int64, len(userTraffic))
 	for i := range userTraffic {
-		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
+		u := userTraffic[i]
+		if cur, ok := data[u.UID]; ok {
+			cur[0] += u.Upload
+			cur[1] += u.Download
+		} else {
+			data[u.UID] = []int64{u.Upload, u.Download}
+		}
 	}
 	const path = "/api/v1/server/UniProxy/push"
 	for attempt := 0; attempt < 2; attempt++ {
-		r, err := c.client.R().
-			SetContext(ctx).
+		r, err := c.newRequest(ctx).
 			SetBody(data).
 			ForceContentType("application/json").
 			Post(path)
@@ -270,8 +312,7 @@ func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffi
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
 	const path = "/api/v1/server/UniProxy/alive"
 	for attempt := 0; attempt < 2; attempt++ {
-		r, err := c.client.R().
-			SetContext(ctx).
+		r, err := c.newRequest(ctx).
 			SetBody(data).
 			ForceContentType("application/json").
 			Post(path)

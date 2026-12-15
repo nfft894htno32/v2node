@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wyx2685/v2node/common/sysmem"
 	"github.com/xtls/xray-core/common"
@@ -280,4 +281,64 @@ func (w *asyncCoalesceWriter) Close() error {
 
 func (w *asyncCoalesceWriter) Interrupt() {
 	w.pReader.Interrupt()
+}
+
+var (
+	_ buf.TimeoutReader    = (*coalesceTimeoutReader)(nil)
+	_ common.Interruptible = (*coalesceTimeoutReader)(nil)
+	_ common.Closable      = (*coalesceTimeoutReader)(nil)
+)
+
+// coalesceTimeoutReader is a zero-goroutine downlink MultiBuffer coalescer for
+// Dispatch (getLink) sessions over XHTTP (Trojan/VMess/AnyTLS/Mux+XHTTP).
+type coalesceTimeoutReader struct {
+	raw      buf.TimeoutReader
+	maxChunk int32
+}
+
+func newCoalesceTimeoutReader(raw buf.TimeoutReader, maxChunk int32) *coalesceTimeoutReader {
+	if maxChunk <= 0 {
+		maxChunk = 64 * 1024
+	}
+	if maxChunk > maxBytesPoolChunkSize {
+		maxChunk = maxBytesPoolChunkSize
+	}
+	return &coalesceTimeoutReader{
+		raw:      raw,
+		maxChunk: maxChunk,
+	}
+}
+
+func (d *DefaultDispatcher) newXHTTPDownlinkReader(raw buf.TimeoutReader) *coalesceTimeoutReader {
+	var policyPerConn int32
+	if d.policy != nil {
+		policyPerConn = d.policy.ForLevel(0).Buffer.PerConnection
+	}
+	_, maxChunk := xhttpDownlinkParamsForRAM(sysmem.TotalBytes(), policyPerConn)
+	return newCoalesceTimeoutReader(raw, maxChunk)
+}
+
+func (r *coalesceTimeoutReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	mb, err := r.raw.ReadMultiBuffer()
+	if !mb.IsEmpty() {
+		mb = coalesceMultiBuffer(mb, r.maxChunk)
+	}
+	return mb, err
+}
+
+func (r *coalesceTimeoutReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	mb, err := r.raw.ReadMultiBufferTimeout(d)
+	if !mb.IsEmpty() {
+		mb = coalesceMultiBuffer(mb, r.maxChunk)
+	}
+	return mb, err
+}
+
+func (r *coalesceTimeoutReader) Interrupt() {
+	common.Interrupt(r.raw)
+}
+
+func (r *coalesceTimeoutReader) Close() error {
+	r.Interrupt()
+	return common.Close(r.raw)
 }

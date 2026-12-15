@@ -1,7 +1,10 @@
 package core
 
 import (
+	"crypto/tls"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 
 	log "github.com/sirupsen/logrus"
@@ -64,10 +67,104 @@ func effectiveBufferSizeKiB(c *conf.Conf) int32 {
 	return defaultBufferSizeKiBForRAM(sysmem.TotalBytes())
 }
 
-// ValidateCoreConfig builds and verifies DNS/Outbound/Route configs without binding sockets.
+func validateInboundPreFlight(info *panel.NodeInfo, idx int) error {
+	if info == nil {
+		return nil
+	}
+	tag := info.Tag
+	if tag == "" {
+		tag = fmt.Sprintf("preflight_%d_%d", info.Id, idx)
+	}
+	if info.Common == nil {
+		return fmt.Errorf("validate inbound %s failed: common config is nil", tag)
+	}
+	if info.Security != panel.Tls {
+		if _, err := buildInbound(info, tag); err != nil {
+			return fmt.Errorf("validate inbound %s failed: %w", tag, err)
+		}
+		return nil
+	}
+
+	if info.Common.CertInfo == nil {
+		return fmt.Errorf("validate inbound %s failed: CertInfo is nil", tag)
+	}
+	cert := info.Common.CertInfo
+	mode := strings.TrimSpace(cert.CertMode)
+	switch mode {
+	case "", "none":
+		if _, err := buildInbound(info, tag); err != nil {
+			return fmt.Errorf("validate inbound %s failed: %w", tag, err)
+		}
+		return nil
+	case "file":
+		if _, err := tls.LoadX509KeyPair(cert.CertFile, cert.KeyFile); err != nil {
+			return fmt.Errorf("validate inbound %s file certificate failed: %w", tag, err)
+		}
+		if _, err := buildInbound(info, tag); err != nil {
+			return fmt.Errorf("validate inbound %s failed: %w", tag, err)
+		}
+		return nil
+	case "remote", "self", "dns", "http":
+		if mode == "remote" {
+			if cert.TlsCert == "" || cert.TlsKey == "" {
+				return fmt.Errorf("validate inbound %s remote certificate failed: tls_cert or tls_key is empty", tag)
+			}
+			if _, err := tls.X509KeyPair([]byte(cert.TlsCert), []byte(cert.TlsKey)); err != nil {
+				return fmt.Errorf("validate inbound %s remote certificate failed: %w", tag, err)
+			}
+		}
+		certMissing := cert.CertFile == "" || cert.KeyFile == ""
+		if !certMissing {
+			_, certErr := os.Stat(cert.CertFile)
+			_, keyErr := os.Stat(cert.KeyFile)
+			if os.IsNotExist(certErr) || os.IsNotExist(keyErr) {
+				certMissing = true
+			}
+		}
+		if certMissing {
+			ts := &info.Common.TlsSettings
+			if ts.EchKey != "" && !strings.EqualFold(strings.TrimSpace(ts.Ech), "cloudflare") {
+				if _, err := normalizeECHServerKeys(ts.EchKey); err != nil {
+					return fmt.Errorf("validate inbound %s failed: invalid ech_key: %w", tag, err)
+				}
+			}
+			if len(ts.Alpn) > 0 {
+				alpnList := coreConf.StringList(ts.Alpn)
+				if _, err := (&coreConf.TLSConfig{ALPN: &alpnList}).Build(); err != nil {
+					return fmt.Errorf("validate inbound %s failed: %w", tag, err)
+				}
+			}
+			infoCopy := *info
+			commonCopy := *info.Common
+			certCopy := *cert
+			certCopy.CertMode = "none"
+			commonCopy.CertInfo = &certCopy
+			infoCopy.Common = &commonCopy
+			if _, err := buildInbound(&infoCopy, tag); err != nil {
+				return fmt.Errorf("validate inbound %s failed: %w", tag, err)
+			}
+			return nil
+		}
+		if _, err := buildInbound(info, tag); err != nil {
+			return fmt.Errorf("validate inbound %s failed: %w", tag, err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("validate inbound %s failed: unsupported cert_mode %q", tag, cert.CertMode)
+	}
+}
+
+// ValidateCoreConfig builds and verifies DNS/Outbound/Route and Inbound configs without binding sockets.
 func ValidateCoreConfig(c *conf.Conf, infos []*panel.NodeInfo) error {
-	_, _, _, err := GetCustomConfig(infos)
-	return err
+	if _, _, _, err := GetCustomConfig(infos); err != nil {
+		return err
+	}
+	for i, info := range infos {
+		if err := validateInboundPreFlight(info, i); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (v *V2Core) Start(infos []*panel.NodeInfo) error {

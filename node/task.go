@@ -68,18 +68,25 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) error {
 	if newN != nil {
 		log.WithField("tag", c.tag).Info("Got updated node info")
 		c.mu.Lock()
-		canHotReload := c.info != nil && c.info.Common != nil && newN.Tag == c.tag && reflect.DeepEqual(c.info.Common.Routes, newN.Common.Routes)
+		canHotReload := c.info != nil && c.info.Common != nil && newN.Common != nil && newN.Tag == c.tag && reflect.DeepEqual(c.info.Common.Routes, newN.Common.Routes)
 		var hotErr error
 		if canHotReload {
 			hotErr = c.reloadInboundLocked(newN)
 		}
 		c.mu.Unlock()
 
-		if !canHotReload || hotErr != nil {
-			if hotErr != nil {
-				log.WithFields(log.Fields{"tag": c.tag, "err": hotErr}).Warn("Single-node hot reload failed, triggering full reload")
-			}
+		if !canHotReload {
 			c.apiClient.ResetNodeETag()
+			c.triggerFullReload()
+			return nil
+		}
+		if hotErr != nil {
+			c.apiClient.ResetNodeETag()
+			if errors.Is(hotErr, errInboundPreserved) {
+				log.WithFields(log.Fields{"tag": c.tag, "err": hotErr}).Error("Single-node hot reload failed; keeping previous inbound active")
+				return nil
+			}
+			log.WithFields(log.Fields{"tag": c.tag, "err": hotErr}).Warn("Single-node hot reload and rollback failed, triggering full reload")
 			c.triggerFullReload()
 			return nil
 		}

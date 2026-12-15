@@ -9,6 +9,7 @@ import (
 const (
 	replayCacheShardCount    = 16
 	defaultReplayWindow      = 60 * time.Second
+	replayClockSlewMargin    = 2 * time.Second
 	defaultReplayMaxPerShard = 8192 // 16 * 8192 = 131072 entries per generation
 )
 
@@ -147,12 +148,17 @@ func (c *Config) getReplayCache() *ReplayCache {
 	window := c.MaxTimeDiff
 	if window <= 0 {
 		window = defaultReplayWindow
-	} else if window <= math.MaxInt64/2 {
-		// Timestamp validation checks |now - ClientTime| <= MaxTimeDiff, which
-		// spans 2*MaxTimeDiff under positive client clock skew. Using
-		// 2*MaxTimeDiff as the per-generation rotation window guarantees every
-		// accepted key stays in (curr U prev) for at least 2*MaxTimeDiff.
-		window *= 2
+	}
+	if window <= (math.MaxInt64-replayClockSlewMargin)/2 {
+		// Timestamp validation checks |now - ClientTime| <= maxTimeDiff
+		// (defaulting to defaultReplayWindow when MaxTimeDiff <= 0), which
+		// spans 2*maxTimeDiff under positive client clock skew. Using
+		// 2*maxTimeDiff + 2s clock-slew safety margin as the per-generation
+		// rotation window guarantees every accepted key stays in (curr U prev)
+		// for at least 2*maxTimeDiff + 2s.
+		window = window*2 + replayClockSlewMargin
+	} else {
+		window = time.Duration(math.MaxInt64)
 	}
 	rc := NewReplayCache(window, defaultReplayMaxPerShard)
 	if c.defaultReplayCache.CompareAndSwap(nil, rc) {

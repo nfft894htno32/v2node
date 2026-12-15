@@ -4,10 +4,10 @@ go 1.27
 
 require (
 	github.com/juju/ratelimit v1.0.2
-	github.com/pires/go-proxyproto v0.15.0
-	github.com/refraction-networking/utls v1.8.2
-	golang.org/x/crypto v0.57.0
-	golang.org/x/sys v0.48.0
+	github.com/pires/go-proxyproto v0.16.0
+	github.com/refraction-networking/utls v1.8.3-0.20260301010127-aa6edf4b11af
+	golang.org/x/crypto v0.58.0
+	golang.org/x/sys v0.49.0
 )
 
 require (

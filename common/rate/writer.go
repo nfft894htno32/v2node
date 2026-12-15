@@ -56,11 +56,20 @@ func (d *DynamicBucket) Rate() int64 {
 }
 
 func (d *DynamicBucket) Update(rate int64) {
+	if rate <= 0 {
+		d.Clear()
+		return
+	}
 	if d.rate.Load() == rate {
 		return
 	}
 	d.v.Store(newSmoothBucket(rate))
 	d.rate.Store(rate)
+}
+
+func (d *DynamicBucket) Clear() {
+	d.v.Store(nil)
+	d.rate.Store(0)
 }
 
 // UserSpeedLimiter holds independent uplink and downlink rate buckets for a user.
@@ -84,12 +93,22 @@ func (u *UserSpeedLimiter) Rate() int64 {
 }
 
 func (u *UserSpeedLimiter) Update(rate int64) {
+	if rate <= 0 {
+		u.Clear()
+		return
+	}
 	if u.rate.Load() == rate {
 		return
 	}
 	u.Up.Update(rate)
 	u.Down.Update(rate)
 	u.rate.Store(rate)
+}
+
+func (u *UserSpeedLimiter) Clear() {
+	u.Up.Clear()
+	u.Down.Clear()
+	u.rate.Store(0)
 }
 
 func NewRateLimitWriter(writer buf.Writer, limiter *DynamicBucket) buf.Writer {

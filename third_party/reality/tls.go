@@ -63,6 +63,14 @@ type CloseWriteConn interface {
 	CloseWrite() error
 }
 
+func closeWriteOrClose(c net.Conn) {
+	if cw, ok := c.(CloseWriteConn); ok {
+		_ = cw.CloseWrite()
+	} else {
+		_ = c.Close()
+	}
+}
+
 type MirrorConn struct {
 	*sync.Mutex
 	net.Conn
@@ -159,7 +167,11 @@ func Value(vals ...byte) (value int) {
 	return
 }
 
-const defaultHandshakeTimeout = 8 * time.Second
+const (
+	defaultDialTimeout             = 5 * time.Second
+	defaultPreAuthHandshakeTimeout = 60 * time.Second
+	defaultHandshakeTimeout        = 8 * time.Second
+)
 
 func handshakeDeadline(ctx context.Context, timeout time.Duration) time.Time {
 	d := time.Now().Add(timeout)
@@ -187,12 +199,22 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 		var d net.Dialer
 		dialContext = d.DialContext
 	}
-	target, err := dialContext(ctx, config.Type, config.Dest)
+	dialTimeout := config.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultDialTimeout
+	}
+	dialCtx, cancelDial := context.WithTimeout(ctx, dialTimeout)
+	target, err := dialContext(dialCtx, config.Type, config.Dest)
+	cancelDial()
 	if err != nil {
 		conn.Close()
 		return nil, errors.New("REALITY: failed to dial dest: " + err.Error())
 	}
 
+	preAuthTimeout := config.PreAuthHandshakeTimeout
+	if preAuthTimeout <= 0 {
+		preAuthTimeout = defaultPreAuthHandshakeTimeout
+	}
 	handshakeTimeout := config.HandshakeTimeout
 	if handshakeTimeout <= 0 {
 		handshakeTimeout = defaultHandshakeTimeout
@@ -210,7 +232,6 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 	if pc, ok := conn.(*proxyproto.Conn); ok {
 		raw = pc.Raw() // for TCP splicing in io.Copy()
 	}
-	underlying := raw.(CloseWriteConn) // *net.TCPConn or *net.UnixConn
 
 	mutex := new(sync.Mutex)
 
@@ -235,8 +256,8 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 		clientHelloTimedOut := false
 		for {
 			mutex.Lock()
-			_ = conn.SetReadDeadline(handshakeDeadline(ctx, handshakeTimeout))
-			hs.clientHello, _, err = hs.c.readClientHello(context.Background()) // TODO: Change some rules in this function.
+			_ = conn.SetReadDeadline(handshakeDeadline(ctx, preAuthTimeout))
+			hs.clientHello, _, err = hs.c.readClientHello(context.Background())
 			_ = conn.SetReadDeadline(time.Time{})
 			if err != nil {
 				var netErr net.Error
@@ -307,9 +328,13 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 					fmt.Printf("REALITY remoteAddr: %v\ths.c.ClientTime: %v\n", remoteAddr, hs.c.ClientTime)
 					fmt.Printf("REALITY remoteAddr: %v\ths.c.ClientShortId: %v\n", remoteAddr, hs.c.ClientShortId)
 				}
+				maxTimeDiff := config.MaxTimeDiff
+				if maxTimeDiff <= 0 && !config.DisableAntiReplay {
+					maxTimeDiff = defaultReplayWindow
+				}
 				if (config.MinClientVer == nil || Value(hs.c.ClientVer[:]...) >= Value(config.MinClientVer...)) &&
 					(config.MaxClientVer == nil || Value(hs.c.ClientVer[:]...) <= Value(config.MaxClientVer...)) &&
-					(config.MaxTimeDiff == 0 || config.time().Sub(hs.c.ClientTime).Abs() <= config.MaxTimeDiff) &&
+					(maxTimeDiff <= 0 || config.time().Sub(hs.c.ClientTime).Abs() <= maxTimeDiff) &&
 					(config.ShortIds[hs.c.ClientShortId]) {
 					var replayKey [32]byte
 					copy(replayKey[:], ciphertext)
@@ -337,7 +362,7 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 			if config.Show && hs.clientHello != nil {
 				fmt.Printf("REALITY remoteAddr: %v\tforwarded SNI: %v\n", remoteAddr, hs.clientHello.serverName)
 			}
-			_, err := io.Copy(target, NewRatelimitedConn(underlying, &config.LimitFallbackUpload))
+			_, err := io.Copy(target, NewRatelimitedConn(raw, &config.LimitFallbackUpload))
 			// close target writer when received FIN (err==nil)
 			if err == nil {
 				targetWriterCloser, ok := target.(CloseWriteConn)
@@ -430,14 +455,17 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 				handshakeLen = 0
 			}
 			start := time.Now()
+			phase2Deadline := handshakeDeadline(ctx, handshakeTimeout)
+			_ = conn.SetDeadline(phase2Deadline)
 			err = hs.handshake()
 			if config.Show {
 				fmt.Printf("REALITY remoteAddr: %v\ths.handshake() err: %v\n", remoteAddr, err)
 			}
 			if err != nil {
+				_ = conn.SetDeadline(time.Time{})
 				break
 			}
-			go func() { // TODO: Probe some time-outs in advance.
+			go func() {
 				if handshakeLen-len(s2cSaved) > 0 {
 					io.ReadFull(target, buf[:handshakeLen-len(s2cSaved)])
 				}
@@ -463,23 +491,28 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 			if maxCCS := peekMaxCCS(key); maxCCS > 0 {
 				hs.c.MaxUselessRecords = maxCCS
 			}
-			_ = conn.SetReadDeadline(handshakeDeadline(ctx, handshakeTimeout))
 			err = hs.readClientFinished()
-			_ = conn.SetReadDeadline(time.Time{})
 			if config.Show {
 				fmt.Printf("REALITY remoteAddr: %v\ths.readClientFinished() err: %v\n", remoteAddr, err)
 			}
 			if err != nil {
+				_ = conn.SetDeadline(time.Time{})
 				break
 			}
-			postHandshakeRecordsLens, maxCCS := getDetectResult(ctx, config, key, sni, alpn)
+			detectCtx, cancelDetect := context.WithDeadline(ctx, phase2Deadline)
+			postHandshakeRecordsLens, maxCCS := getDetectResult(detectCtx, config, key, sni, alpn)
+			cancelDetect()
 			if maxCCS > 0 {
 				hs.c.MaxUselessRecords = maxCCS
 			} else if hs.c.MaxUselessRecords <= 0 {
 				hs.c.MaxUselessRecords = maxUselessRecords
 			}
 			if a, ok := hs.c.out.cipher.(aead); ok {
+				emitted := 0
 				for _, length := range postHandshakeRecordsLens {
+					if emitted >= maxPostHandshakeRecords {
+						break
+					}
 					if length < 22 || length > maxPlaintext+22 {
 						continue
 					}
@@ -492,12 +525,21 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 					plainText[5] = 23
 					postHandshakeRecord := a.Seal(plainText[:5], hs.c.out.seq[:], plainText[5:], plainText[:5])
 					hs.c.out.incSeq()
-					hs.c.write(postHandshakeRecord)
+					_, err = hs.c.write(postHandshakeRecord)
 					if config.Show {
 						fmt.Printf("REALITY remoteAddr: %v\tlen(postHandshakeRecord): %v\n", remoteAddr, len(postHandshakeRecord))
 					}
+					if err != nil {
+						break
+					}
+					emitted++
+				}
+				if err != nil {
+					_ = conn.SetDeadline(time.Time{})
+					break
 				}
 			}
+			_ = conn.SetDeadline(time.Time{})
 			hs.c.isHandshakeComplete.Store(true)
 			break
 		}
@@ -506,16 +548,16 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 			if hs.c.conn == conn { // if we processed the Client Hello successfully but the target did not
 				waitGroup.Add(1)
 				go func() {
-					io.Copy(target, NewRatelimitedConn(underlying, &config.LimitFallbackUpload))
+					io.Copy(target, NewRatelimitedConn(raw, &config.LimitFallbackUpload))
 					waitGroup.Done()
 				}()
 			}
 			conn.Write(s2cSaved)
-			io.Copy(underlying, NewRatelimitedConn(target, &config.LimitFallbackDownload))
+			io.Copy(raw, NewRatelimitedConn(target, &config.LimitFallbackDownload))
 			// Here is bidirectional direct forwarding:
-			// client ---underlying--- server ---target--- dest
-			// Call `underlying.CloseWrite()` once `io.Copy()` returned
-			underlying.CloseWrite()
+			// client ---raw--- server ---target--- dest
+			// Half-close write side (or close if unsupported) once io.Copy() returned
+			closeWriteOrClose(raw)
 		}
 		waitGroup.Done()
 	}()
@@ -577,24 +619,20 @@ type listener struct {
 	net.Listener
 	config *Config
 	// [REALITY] SECTION: listener
-	conns chan net.Conn
-	err   error
+	conns      chan net.Conn
+	acceptDone chan struct{}
+	err        error
 }
 
 // Accept waits for and returns the next incoming TLS connection.
 // The returned connection is of type *Conn.
 func (l *listener) Accept() (net.Conn, error) {
-	/*
-		c, err := l.Listener.Accept()
-		if err != nil {
-			return nil, err
-		}
-		return Server(c, l.config), nil
-	*/
-	if c, ok := <-l.conns; ok {
+	select {
+	case c := <-l.conns:
 		return c, nil
+	case <-l.acceptDone:
+		return nil, l.err
 	}
-	return nil, l.err
 }
 
 // NewListener creates a Listener which accepts connections from an inner
@@ -606,26 +644,29 @@ func NewListener(inner net.Listener, config *Config) net.Listener {
 	l := new(listener)
 	l.Listener = inner
 	l.config = config
-	{
-		l.conns = make(chan net.Conn)
-		go func() {
-			for {
-				c, err := l.Listener.Accept()
+	l.conns = make(chan net.Conn)
+	l.acceptDone = make(chan struct{})
+	go func() {
+		for {
+			rawConn, err := l.Listener.Accept()
+			if err != nil {
+				l.err = err
+				close(l.acceptDone)
+				return
+			}
+			go func(c net.Conn) {
+				rc, err := Server(context.Background(), c, l.config)
 				if err != nil {
-					l.err = err
-					close(l.conns)
 					return
 				}
-				go func() {
-					defer func() { recover() }()
-					c, err = Server(context.Background(), c, l.config)
-					if err == nil {
-						l.conns <- c
-					}
-				}()
-			}
-		}()
-	}
+				select {
+				case l.conns <- rc:
+				case <-l.acceptDone:
+					_ = rc.Close()
+				}
+			}(rawConn)
+		}
+	}()
 	return l
 }
 

@@ -786,17 +786,22 @@ func TestReplayCacheShardingRotationAndFailClosed(t *testing.T) {
 		t.Fatal("expected key 100 to be accepted after >= 2*window idle jump")
 	}
 
-	// Verify Config default ReplayCache window behavior.
+	// Verify Config default ReplayCache window behavior (2*maxTimeDiff + 2s clock-slew margin).
+	wantDefaultWin := 2*defaultReplayWindow + replayClockSlewMargin
 	cfgZero := &Config{}
-	if got := cfgZero.getReplayCache().Window(); got != 60*time.Second {
-		t.Fatalf("expected default 60s replay window when MaxTimeDiff==0, got %v", got)
+	if got := cfgZero.getReplayCache().Window(); got != wantDefaultWin {
+		t.Fatalf("expected %v replay window when MaxTimeDiff==0, got %v", wantDefaultWin, got)
 	}
 	if got := cfgZero.getReplayCache().MaxEntriesPerShard(); got != defaultReplayMaxPerShard {
 		t.Fatalf("expected default maxPerShard=%d, got %d", defaultReplayMaxPerShard, got)
 	}
 	cfg60 := &Config{MaxTimeDiff: 60 * time.Second}
-	if got := cfg60.getReplayCache().Window(); got != 120*time.Second {
-		t.Fatalf("expected 2*MaxTimeDiff (120s) replay window for positive clock skew coverage, got %v", got)
+	if got := cfg60.getReplayCache().Window(); got != wantDefaultWin {
+		t.Fatalf("expected 2*MaxTimeDiff+2s (%v) replay window for positive clock skew coverage, got %v", wantDefaultWin, got)
+	}
+	cfgOverflow := &Config{MaxTimeDiff: time.Duration(math.MaxInt64)}
+	if got := cfgOverflow.getReplayCache().Window(); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("expected overflow-guarded MaxInt64 window, got %v", got)
 	}
 
 	// Verify Fail-Closed also causes silent fallback to origin end-to-end.
@@ -1047,6 +1052,29 @@ func TestColdStartNo5sBlockInvalidLensNoPanicAndAutoRefresh(t *testing.T) {
 			DetectPostHandshakeRecordsLens(cfg)
 		}
 
+		waitRefreshDone := func() {
+			dl := time.Now().Add(3 * time.Second)
+			for time.Now().Before(dl) {
+				allIdle := true
+				for alpn := range 3 {
+					k := detectKey(origin.addr, testMockSNI, alpn)
+					if raw, ok := detectEntries.Load(k); ok {
+						e := raw.(*detectEntry)
+						e.mu.Lock()
+						if e.refreshing || !e.readyClosed {
+							allIdle = false
+						}
+						e.mu.Unlock()
+					}
+				}
+				if allIdle {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatal("timed out waiting for probe refreshing flags to clear")
+		}
+
 		key1 := detectKey(origin.addr, testMockSNI, 1)
 		rawEntry, ok := detectEntries.Load(key1)
 		if !ok {
@@ -1056,8 +1084,11 @@ func TestColdStartNo5sBlockInvalidLensNoPanicAndAutoRefresh(t *testing.T) {
 		select {
 		case <-entry.readyCh:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for initial failed probe to finish")
+			t.Fatal("timed out waiting for initial failed probe readyCh")
 		}
+		// Since readyCh now unblocks as soon as probePostHandshakeRecords finishes,
+		// wait for the background CCS probe goroutines to finish before flipping failDial.
+		waitRefreshDone()
 
 		// Each of 3 ALPN keys runs 2 probes (NST+CCS) = 6 dials total despite 10 rapid calls.
 		if dials := dialCounter.Load(); dials > 6 {
@@ -1090,30 +1121,8 @@ func TestColdStartNo5sBlockInvalidLensNoPanicAndAutoRefresh(t *testing.T) {
 			t.Fatalf("expected auto-refresh recovery with lensValid=true ccsValid=true maxCCS=16, got lensValid=%v ccsValid=%v maxCCS=%d", lensValid, ccsValid, maxCCS)
 		}
 
-		// Wait until all initial/refresh probe goroutines finish clearing refreshing flags
+		// Wait until all refresh probe goroutines finish clearing refreshing flags
 		// before swapping package-level detectNow under -race.
-		waitRefreshDone := func() {
-			dl := time.Now().Add(3 * time.Second)
-			for time.Now().Before(dl) {
-				allIdle := true
-				for alpn := range 3 {
-					k := detectKey(origin.addr, testMockSNI, alpn)
-					if raw, ok := detectEntries.Load(k); ok {
-						e := raw.(*detectEntry)
-						e.mu.Lock()
-						if e.refreshing || !e.readyClosed {
-							allIdle = false
-						}
-						e.mu.Unlock()
-					}
-				}
-				if allIdle {
-					return
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			t.Fatal("timed out waiting for probe refreshing flags to clear")
-		}
 		waitRefreshDone()
 
 		// Verify a healthy 0-NST target does NOT beacon every detectRetryInterval (15s),
@@ -1301,8 +1310,20 @@ func parseTLSAppRecordWireLens(t *testing.T, wire []byte) []int {
 func TestHandshakeTimeoutAndDeadlineCleared(t *testing.T) {
 	origin := startMockOriginServer(t)
 	fix := startRealityServerFixture(t, origin, func(cfg *Config) {
+		cfg.PreAuthHandshakeTimeout = 450 * time.Millisecond
 		cfg.HandshakeTimeout = 150 * time.Millisecond
 	})
+
+	// Verify Config.Clone copies DialTimeout and PreAuthHandshakeTimeout.
+	cfgToClone := &Config{
+		DialTimeout:             3 * time.Second,
+		PreAuthHandshakeTimeout: 45 * time.Second,
+		HandshakeTimeout:        6 * time.Second,
+	}
+	clonedCfg := cfgToClone.Clone()
+	if clonedCfg.DialTimeout != 3*time.Second || clonedCfg.PreAuthHandshakeTimeout != 45*time.Second || clonedCfg.HandshakeTimeout != 6*time.Second {
+		t.Fatalf("Config.Clone did not preserve timeout fields: %+v", clonedCfg)
+	}
 
 	key := detectKey(origin.addr, testMockSNI, 1)
 	GlobalPostHandshakeRecordsLens.Store(key, []int{})
@@ -1313,7 +1334,30 @@ func TestHandshakeTimeoutAndDeadlineCleared(t *testing.T) {
 		detectEntries.Delete(key)
 	})
 
-	// 1. Slowloris probe stalls before ClientHello -> server terminates within HandshakeTimeout.
+	// 1. Pre-auth timing oracle check (R-1): waiting longer than HandshakeTimeout (150ms)
+	// but shorter than PreAuthHandshakeTimeout (450ms) before sending ClientHello MUST NOT
+	// be prematurely terminated at HandshakeTimeout!
+	delayedProbe, err := net.DialTimeout("tcp", fix.addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial delayed pre-auth client: %v", err)
+	}
+	time.Sleep(240 * time.Millisecond) // > 150ms HandshakeTimeout, < 450ms PreAuthHandshakeTimeout
+	tlsDelayed := gotls.Client(delayedProbe, &gotls.Config{
+		ServerName: testMockSNI,
+		RootCAs:    origin.certPool,
+		MinVersion: gotls.VersionTLS13,
+	})
+	if err := tlsDelayed.Handshake(); err != nil {
+		_ = delayedProbe.Close()
+		t.Fatalf("pre-auth connection delayed > HandshakeTimeout was prematurely cut off (timing oracle): %v", err)
+	}
+	status, body, err := doHTTPGetOverConn(tlsDelayed)
+	_ = tlsDelayed.Close()
+	if err != nil || status != http.StatusOK || body != testMockOriginBody {
+		t.Fatalf("delayed pre-auth fallback HTTP failed: status=%d body=%q err=%v", status, body, err)
+	}
+
+	// 2. Pre-auth safety cap: probe stalling past PreAuthHandshakeTimeout (450ms) IS cleaned up.
 	slowConn, err := net.DialTimeout("tcp", fix.addr, 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial slowloris: %v", err)
@@ -1322,30 +1366,30 @@ func TestHandshakeTimeoutAndDeadlineCleared(t *testing.T) {
 	select {
 	case serr := <-fix.srvErrs:
 		if serr == nil {
-			t.Fatal("expected error on slowloris timeout")
+			t.Fatal("expected error on PreAuthHandshakeTimeout expiry")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("slowloris connection was not timed out by HandshakeTimeout")
+		t.Fatal("slowloris connection was not timed out by PreAuthHandshakeTimeout")
 	}
 
-	// 2. Slowloris probe sends valid REALITY ClientHello, reads ServerHello, then stalls before ClientFinished.
+	// 3. Post-auth Phase 2 read timeout: client sends valid REALITY ClientHello, reads ServerHello,
+	// then stalls before ClientFinished -> MUST terminate within HandshakeTimeout (~150ms).
 	tplStall := buildRealityClientHelloTemplate(t, fix.pubKey, fix.shortID, time.Now(), []string{"http/1.1"})
 	stallConn, err := net.DialTimeout("tcp", fix.addr, 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial stall client: %v", err)
 	}
 	defer stallConn.Close()
-	// Wrap ClientHello in TLS record header {22, 3, 1, len_hi, len_lo}.
 	rec := make([]byte, 5+len(tplStall.rawHello))
 	rec[0] = 22
 	rec[1] = 3
 	rec[2] = 1
 	binary.BigEndian.PutUint16(rec[3:5], uint16(len(tplStall.rawHello)))
 	copy(rec[5:], tplStall.rawHello)
+	postAuthStart := time.Now()
 	if _, err := stallConn.Write(rec); err != nil {
 		t.Fatalf("write stall ClientHello: %v", err)
 	}
-	// Drain server handshake response so server advances to readClientFinished(), then stall.
 	_ = stallConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 	drainBuf := make([]byte, 4096)
 	_, _ = stallConn.Read(drainBuf)
@@ -1354,11 +1398,14 @@ func TestHandshakeTimeoutAndDeadlineCleared(t *testing.T) {
 		if serr == nil {
 			t.Fatal("expected error when client stalls before ClientFinished")
 		}
+		if elapsed := time.Since(postAuthStart); elapsed > 400*time.Millisecond {
+			t.Fatalf("post-auth stall took %v, expected HandshakeTimeout (~150ms) instead of PreAuthHandshakeTimeout", elapsed)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("slow ClientFinished connection was not timed out by HandshakeTimeout")
 	}
 
-	// 3. Authenticated REALITY conn: deadline MUST be cleared so idle > HandshakeTimeout still works.
+	// 4. Authenticated REALITY conn: deadline MUST be cleared so idle > HandshakeTimeout still works.
 	c1, err := dialRealityTestClient(t, fix.addr, fix.pubKey, fix.shortID, origin.certPool, time.Now(), makeDeterministicSeed(61), []string{"http/1.1"})
 	if err != nil {
 		t.Fatalf("REALITY handshake failed: %v", err)
@@ -1389,7 +1436,7 @@ func TestHandshakeTimeoutAndDeadlineCleared(t *testing.T) {
 		t.Fatalf("read after HandshakeTimeout failed: got %q err=%v", string(buf[:n]), err)
 	}
 
-	// 3. Fallback conn: deadline MUST be cleared so long-lived fallback to origin works.
+	// 5. Fallback conn: deadline MUST be cleared so long-lived fallback to origin works.
 	rawFallback, err := net.DialTimeout("tcp", fix.addr, 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial fallback: %v", err)
@@ -1406,10 +1453,723 @@ func TestHandshakeTimeoutAndDeadlineCleared(t *testing.T) {
 	defer tlsFallback.Close()
 
 	time.Sleep(250 * time.Millisecond) // > 150ms HandshakeTimeout
-	status, body, err := doHTTPGetOverConn(tlsFallback)
+	status, body, err = doHTTPGetOverConn(tlsFallback)
 	if err != nil || status != http.StatusOK || body != testMockOriginBody {
 		t.Fatalf("long-lived fallback HTTP failed after HandshakeTimeout: status=%d body=%q err=%v", status, body, err)
 	}
+}
+
+type blockingWriteConn struct {
+	net.Conn
+	mu            sync.Mutex
+	writeDeadline time.Time
+	notifyCh      chan struct{}
+}
+
+func (b *blockingWriteConn) SetDeadline(t time.Time) error {
+	_ = b.Conn.SetDeadline(t)
+	return b.SetWriteDeadline(t)
+}
+
+func (b *blockingWriteConn) SetWriteDeadline(t time.Time) error {
+	b.mu.Lock()
+	b.writeDeadline = t
+	ch := b.notifyCh
+	b.notifyCh = make(chan struct{})
+	b.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+	return nil
+}
+
+func (b *blockingWriteConn) Write(p []byte) (int, error) {
+	for {
+		b.mu.Lock()
+		dl := b.writeDeadline
+		ch := b.notifyCh
+		b.mu.Unlock()
+
+		if !dl.IsZero() {
+			wait := time.Until(dl)
+			if wait <= 0 {
+				return 0, timeoutError{}
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+				return 0, timeoutError{}
+			case <-ch:
+				timer.Stop()
+			}
+		} else {
+			<-ch
+		}
+	}
+}
+
+func TestDialTimeoutAndPhase2WriteDeadline(t *testing.T) {
+	// 1. DialTimeout bounds blackholed Dest dial (R-5).
+	cClient, cServer := net.Pipe()
+	defer cClient.Close()
+	defer cServer.Close()
+
+	privKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	cfg := &Config{
+		Type:        "tcp",
+		Dest:        "198.51.100.1:443",
+		DialTimeout: 100 * time.Millisecond,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		PrivateKey: privKey,
+	}
+	start := time.Now()
+	_, err = Server(context.Background(), cServer, cfg)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error when Dest dial times out")
+	}
+	if elapsed > 800*time.Millisecond {
+		t.Fatalf("expected Dest dial to fail within ~100ms DialTimeout, took %v", elapsed)
+	}
+
+	// 2. Phase 2 SetDeadline bounds stalled server flight / fake NST writes (R-5).
+	origin := startMockOriginServer(t)
+	var shortID [8]byte
+	copy(shortID[:], []byte{1, 2, 3, 4, 5, 6, 7, 8})
+	key := detectKey(origin.addr, testMockSNI, 1)
+	GlobalPostHandshakeRecordsLens.Store(key, []int{64})
+	GlobalMaxCSSMsgCount.Store(key, 16)
+	t.Cleanup(func() {
+		GlobalPostHandshakeRecordsLens.Delete(key)
+		GlobalMaxCSSMsgCount.Delete(key)
+		detectEntries.Delete(key)
+	})
+
+	var d net.Dialer
+	srvCfg := &Config{
+		DialContext:      d.DialContext,
+		Type:             "tcp",
+		Dest:             origin.addr,
+		ServerNames:      map[string]bool{testMockSNI: true},
+		PrivateKey:       privKey,
+		MaxTimeDiff:      60 * time.Second,
+		ShortIds:         map[[8]byte]bool{shortID: true},
+		HandshakeTimeout: 120 * time.Millisecond,
+		RootCAs:          origin.certPool,
+	}
+
+	pClient, pServer := net.Pipe()
+	defer pClient.Close()
+	bwConn := &blockingWriteConn{
+		Conn:     pServer,
+		notifyCh: make(chan struct{}),
+	}
+
+	tpl := buildRealityClientHelloTemplate(t, privKey.PublicKey().Bytes(), shortID, time.Now(), []string{"http/1.1"})
+	rec := make([]byte, 5+len(tpl.rawHello))
+	rec[0] = 22
+	rec[1] = 3
+	rec[2] = 1
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(tpl.rawHello)))
+	copy(rec[5:], tpl.rawHello)
+
+	srvDone := make(chan error, 1)
+	go func() {
+		_, serr := Server(context.Background(), bwConn, srvCfg)
+		srvDone <- serr
+	}()
+	if _, err := pClient.Write(rec); err != nil {
+		t.Fatalf("write ClientHello to pipe: %v", err)
+	}
+
+	select {
+	case serr := <-srvDone:
+		if serr == nil {
+			t.Fatal("expected Phase 2 write timeout error on stalled client write")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Phase 2 write did not time out within HandshakeTimeout")
+	}
+}
+
+func TestReadyChUnblocksBeforeProbeMaxCCSAndSemaphoreBoundsBurst(t *testing.T) {
+	t.Run("readyCh_unblocks_before_slow_ccs_probe", func(t *testing.T) {
+		origFirst := detectPostHandshakeFirstTimeout
+		origIdle := detectPostHandshakeIdleTimeout
+		origTotal := detectPostHandshakeTotalTimeout
+		origCCS := detectCCSProbeWait
+		origWait := detectWaitTimeout
+
+		detectPostHandshakeFirstTimeout = 60 * time.Millisecond
+		detectPostHandshakeIdleTimeout = 30 * time.Millisecond
+		detectPostHandshakeTotalTimeout = 150 * time.Millisecond
+		detectCCSProbeWait = 400 * time.Millisecond
+		detectWaitTimeout = 1500 * time.Millisecond
+		t.Cleanup(func() {
+			detectPostHandshakeFirstTimeout = origFirst
+			detectPostHandshakeIdleTimeout = origIdle
+			detectPostHandshakeTotalTimeout = origTotal
+			detectCCSProbeWait = origCCS
+			detectWaitTimeout = origWait
+		})
+
+		origin := startMockOriginServer(t)
+		ccsRelease := make(chan struct{})
+		var netDialer net.Dialer
+
+		// Proxy in front of origin that passes normal NST probe traffic immediately,
+		// while holding CCS burst probes (repeated CCSMsg) open until ccsRelease closes.
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen silent-ccs origin: %v", err)
+		}
+		defer rawLn.Close()
+		go func() {
+			for {
+				rc, aerr := rawLn.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(raw net.Conn) {
+					defer raw.Close()
+					// Perform standard TLS 1.3 handshake up to ServerFinished using a pipe + filtering proxy
+					// that drops client CCS bursts (len == 12, 90, 96 of repeated CCSMsg) so server never alerts!
+					backend, berr := net.Dial("tcp", origin.addr)
+					if berr != nil {
+						return
+					}
+					defer backend.Close()
+					go func() {
+						_, _ = io.Copy(raw, backend)
+					}()
+					buf := make([]byte, 16384)
+					for {
+						n, rerr := raw.Read(buf)
+						if n > 0 {
+							chunk := buf[:n]
+							if len(chunk) >= 12 && bytes.Equal(chunk[:12], bytes.Repeat(CCSMsg, 2)) {
+								// Swallow CCS probe payload and hold open until ccsRelease!
+								<-ccsRelease
+								return
+							}
+							if _, werr := backend.Write(chunk); werr != nil {
+								return
+							}
+						}
+						if rerr != nil {
+							return
+						}
+					}
+				}(rc)
+			}
+		}()
+
+		cfg := &Config{
+			DialContext: netDialer.DialContext,
+			Type:        "tcp",
+			Dest:        rawLn.Addr().String(),
+			ServerNames: map[string]bool{testMockSNI: true},
+			RootCAs:     origin.certPool,
+		}
+		slowKey := detectKey(cfg.Dest, testMockSNI, 1)
+		t.Cleanup(func() {
+			detectEntries.Delete(slowKey)
+			GlobalPostHandshakeRecordsLens.Delete(slowKey)
+			GlobalMaxCSSMsgCount.Delete(slowKey)
+		})
+
+		start := time.Now()
+		_, maxCCS := getDetectResult(context.Background(), cfg, slowKey, testMockSNI, 1)
+		elapsed := time.Since(start)
+		close(ccsRelease)
+
+		// NST probe finishes in ~60-150ms, whereas CCS probe was blocked on ccsRelease (and detectWaitTimeout=1.5s).
+		if elapsed >= 900*time.Millisecond {
+			t.Fatalf("getDetectResult waited %v for probeMaxCCS instead of unblocking when NST probe finished!", elapsed)
+		}
+		if maxCCS != 0 {
+			t.Fatalf("expected maxCCS=0 while probeMaxCCS was still in-flight, got %d", maxCCS)
+		}
+
+		// Wait for probeMaxCCS cleanup to finish after ccsRelease closed.
+		if rawEntry, ok := detectEntries.Load(slowKey); ok {
+			e := rawEntry.(*detectEntry)
+			dl := time.Now().Add(3 * time.Second)
+			for time.Now().Before(dl) {
+				e.mu.Lock()
+				done := !e.refreshing
+				e.mu.Unlock()
+				if done {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	})
+
+	t.Run("probe_semaphore_bounds_concurrent_dials", func(t *testing.T) {
+		var (
+			activeDials atomic.Int32
+			peakDials   atomic.Int32
+		)
+		snis := map[string]bool{
+			"s1.test": true,
+			"s2.test": true,
+			"s3.test": true,
+			"s4.test": true,
+		}
+		dest := "127.0.0.1:9"
+		for sni := range snis {
+			for alpn := range 3 {
+				k := detectKey(dest, sni, alpn)
+				detectEntries.Delete(k)
+				t.Cleanup(func() {
+					detectEntries.Delete(k)
+					GlobalPostHandshakeRecordsLens.Delete(k)
+					GlobalMaxCSSMsgCount.Delete(k)
+				})
+			}
+		}
+
+		cfg := &Config{
+			Type:        "tcp",
+			Dest:        dest,
+			ServerNames: snis,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				cur := activeDials.Add(1)
+				for {
+					prev := peakDials.Load()
+					if cur <= prev || peakDials.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(25 * time.Millisecond)
+				activeDials.Add(-1)
+				return nil, errors.New("probe-sem-test-dial-fail")
+			},
+		}
+
+		DetectPostHandshakeRecordsLens(cfg)
+
+		// Wait for all 4 * 3 = 12 entries (24 probe goroutines) to finish.
+		dl := time.Now().Add(5 * time.Second)
+		for time.Now().Before(dl) {
+			allDone := true
+			for sni := range snis {
+				for alpn := range 3 {
+					raw, ok := detectEntries.Load(detectKey(dest, sni, alpn))
+					if !ok {
+						allDone = false
+						continue
+					}
+					e := raw.(*detectEntry)
+					e.mu.Lock()
+					if e.refreshing || !e.readyClosed {
+						allDone = false
+					}
+					e.mu.Unlock()
+				}
+			}
+			if allDone {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		if peak := peakDials.Load(); peak > maxConcurrentDetectProbes {
+			t.Fatalf("probe concurrency exceeded maxConcurrentDetectProbes (%d): peak=%d", maxConcurrentDetectProbes, peak)
+		}
+	})
+
+	t.Run("ccs_detect_timeout_does_not_false_alert", func(t *testing.T) {
+		origCCS := detectCCSProbeWait
+		detectCCSProbeWait = 40 * time.Millisecond
+		t.Cleanup(func() { detectCCSProbeWait = origCCS })
+
+		// Custom Conn whose Read immediately returns a local net.Error timeout without peer alert/EOF.
+		cClient, cServer := net.Pipe()
+		defer cClient.Close()
+		defer cServer.Close()
+		go func() {
+			_, _ = io.Copy(io.Discard, cServer)
+		}()
+
+		timeoutReaderConn := &immediateReadTimeoutConn{Conn: cClient}
+		var gotCCS int
+		ccsConn := &CCSDetectConn{
+			Conn: timeoutReaderConn,
+			Key:  "ccs-timeout-non-alert",
+			onResult: func(v int) {
+				gotCCS = v
+			},
+		}
+		if _, err := ccsConn.Write(CCSMsg); err != nil {
+			t.Fatalf("CCSDetectConn.Write failed: %v", err)
+		}
+		if gotCCS != math.MaxInt {
+			t.Fatalf("local read timeout falsely signaled alertCh: got maxCCS=%d, want MaxInt", gotCCS)
+		}
+	})
+}
+
+type immediateReadTimeoutConn struct {
+	net.Conn
+}
+
+func (c *immediateReadTimeoutConn) Read(_ []byte) (int, error) {
+	return 0, timeoutError{}
+}
+
+func TestPostHandshakeRecordsCappedAt8(t *testing.T) {
+	origFirst := detectPostHandshakeFirstTimeout
+	origIdle := detectPostHandshakeIdleTimeout
+	origTotal := detectPostHandshakeTotalTimeout
+	detectPostHandshakeFirstTimeout = 50 * time.Millisecond
+	detectPostHandshakeIdleTimeout = 20 * time.Millisecond
+	detectPostHandshakeTotalTimeout = 150 * time.Millisecond
+	t.Cleanup(func() {
+		detectPostHandshakeFirstTimeout = origFirst
+		detectPostHandshakeIdleTimeout = origIdle
+		detectPostHandshakeTotalTimeout = origTotal
+	})
+
+	// 1. Verify PostHandshakeRecordDetectConn.Read caps >8 records to maxPostHandshakeRecords (8).
+	pClient, pServer := net.Pipe()
+	defer pClient.Close()
+	go func() {
+		defer pServer.Close()
+		var stream bytes.Buffer
+		for i := 0; i < 20; i++ {
+			rec := make([]byte, 40)
+			rec[0] = 23
+			rec[1] = 3
+			rec[2] = 3
+			binary.BigEndian.PutUint16(rec[3:5], uint16(len(rec)-5))
+			stream.Write(rec)
+		}
+		_, _ = pServer.Write(stream.Bytes())
+	}()
+
+	var detected []int
+	dConn := &PostHandshakeRecordDetectConn{
+		Conn:    pClient,
+		Key:     "cap-detect-test",
+		CcsSent: true,
+		onResult: func(lens []int) {
+			detected = lens
+		},
+	}
+	buf := make([]byte, 64)
+	_, _ = dConn.Read(buf)
+	if len(detected) != maxPostHandshakeRecords {
+		t.Fatalf("expected detected post-handshake records capped at %d, got %d", maxPostHandshakeRecords, len(detected))
+	}
+
+	// 2. Verify reality.Server also caps emission at 8 even if GlobalPostHandshakeRecordsLens has 20 records
+	// (preventing utls maxUselessRecords=16 'tls: too many ignored records' disconnect).
+	origin := startMockOriginServer(t)
+	fix := startRealityServerFixture(t, origin, nil)
+
+	key := detectKey(origin.addr, testMockSNI, 1)
+	manyLens := make([]int, 20)
+	for i := range manyLens {
+		manyLens[i] = 64
+	}
+	GlobalPostHandshakeRecordsLens.Store(key, manyLens)
+	GlobalMaxCSSMsgCount.Store(key, 16)
+	t.Cleanup(func() {
+		GlobalPostHandshakeRecordsLens.Delete(key)
+		GlobalMaxCSSMsgCount.Delete(key)
+		detectEntries.Delete(key)
+	})
+
+	c, err := dialRealityTestClient(t, fix.addr, fix.pubKey, fix.shortID, origin.certPool, time.Now(), makeDeterministicSeed(88), []string{"http/1.1"})
+	if err != nil {
+		t.Fatalf("REALITY handshake failed with 20 cached NST lens: %v", err)
+	}
+	defer c.uConn.Close()
+
+	var srvConn *Conn
+	select {
+	case srvConn = <-fix.accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server Conn")
+	}
+	defer srvConn.Close()
+
+	go func() {
+		_, _ = srvConn.Write([]byte("capped-nst-ok"))
+	}()
+	rbuf := make([]byte, 32)
+	n, err := c.uConn.Read(rbuf)
+	if err != nil || string(rbuf[:n]) != "capped-nst-ok" {
+		t.Fatalf("client Read failed (utls ignored records overflow?): got %q err=%v", string(rbuf[:n]), err)
+	}
+}
+
+type noCloseWriteConn struct {
+	net.Conn
+}
+
+type closeTrackingListener struct {
+	net.Listener
+	onWrap func(net.Conn) net.Conn
+}
+
+func (l *closeTrackingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if l.onWrap != nil {
+		return l.onWrap(c), nil
+	}
+	return c, nil
+}
+
+type closeTrackingConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeTrackingConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestNewListenerInFlightCloseNoLeakAndNonCloseWriteWrapper(t *testing.T) {
+	t.Run("new_listener_close_closes_inflight_conn_without_panic", func(t *testing.T) {
+		origin := startMockOriginServer(t)
+		privKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate x25519 key: %v", err)
+		}
+		var shortID [8]byte
+		copy(shortID[:], []byte{0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18})
+
+		key := detectKey(origin.addr, testMockSNI, 1)
+		GlobalPostHandshakeRecordsLens.Store(key, []int{})
+		GlobalMaxCSSMsgCount.Store(key, 16)
+		t.Cleanup(func() {
+			for alpn := range 3 {
+				k := detectKey(origin.addr, testMockSNI, alpn)
+				GlobalPostHandshakeRecordsLens.Delete(k)
+				GlobalMaxCSSMsgCount.Delete(k)
+				detectEntries.Delete(k)
+			}
+		})
+
+		dialEntered := make(chan struct{})
+		releaseDial := make(chan struct{})
+		var dialOnce sync.Once
+		var netDialer net.Dialer
+
+		cfg := &Config{
+			Type:        "tcp",
+			Dest:        origin.addr,
+			ServerNames: map[string]bool{testMockSNI: true},
+			PrivateKey:  privKey,
+			MaxTimeDiff: 60 * time.Second,
+			ShortIds:    map[[8]byte]bool{shortID: true},
+			RootCAs:     origin.certPool,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				// Only gate REALITY Server's Dest dial after client connects (skip background Detect probes by pre-seeding or gating once after listener ready).
+				dialOnce.Do(func() {
+					close(dialEntered)
+					<-releaseDial
+				})
+				return netDialer.DialContext(ctx, network, address)
+			},
+		}
+		// Pre-seed detectEntries as ready so NewListener's background DetectPostHandshakeRecordsLens doesn't consume dialOnce.
+		for alpn := range 3 {
+			k := detectKey(origin.addr, testMockSNI, alpn)
+			ch := make(chan struct{})
+			close(ch)
+			detectEntries.Store(k, &detectEntry{
+				readyCh:     ch,
+				readyClosed: true,
+				lens:        []int{},
+				lensValid:   true,
+				maxCCS:      16,
+				ccsValid:    true,
+				updatedAt:   time.Now(),
+			})
+		}
+
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		var tracked []*closeTrackingConn
+		var trackedMu sync.Mutex
+		wrapLn := &closeTrackingListener{
+			Listener: rawLn,
+			onWrap: func(c net.Conn) net.Conn {
+				tc := &closeTrackingConn{Conn: c}
+				trackedMu.Lock()
+				tracked = append(tracked, tc)
+				trackedMu.Unlock()
+				return tc
+			},
+		}
+
+		rl := NewListener(wrapLn, cfg)
+
+		acceptErrCh := make(chan error, 1)
+		go func() {
+			c, aerr := rl.Accept()
+			if c != nil {
+				_ = c.Close()
+			}
+			acceptErrCh <- aerr
+		}()
+
+		clientDone := make(chan struct{})
+		go func() {
+			defer close(clientDone)
+			res, cerr := dialRealityTestClient(t, rawLn.Addr().String(), privKey.PublicKey().Bytes(), shortID, origin.certPool, time.Now(), makeDeterministicSeed(91), []string{"http/1.1"})
+			if cerr == nil && res != nil && res.uConn != nil {
+				// Even if TLS handshake finished right before server closed rc, reading must immediately return EOF/error.
+				_ = res.uConn.SetReadDeadline(time.Now().Add(time.Second))
+				var b [8]byte
+				_, _ = res.uConn.Read(b[:])
+				_ = res.uConn.Close()
+			}
+		}()
+
+		// Wait until in-flight connection is inside reality.Server(), then close NewListener!
+		select {
+		case <-dialEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for in-flight Server() dial")
+		}
+
+		if err := rl.Close(); err != nil {
+			t.Fatalf("rl.Close failed: %v", err)
+		}
+		select {
+		case aerr := <-acceptErrCh:
+			if aerr == nil {
+				t.Fatal("expected rl.Accept() to return error after rl.Close()")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("rl.Accept() did not unblock on rl.Close()")
+		}
+
+		// Now release the in-flight handshake so Server() finishes AFTER l.acceptDone is closed.
+		close(releaseDial)
+		<-clientDone
+
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			trackedMu.Lock()
+			allClosed := len(tracked) == 1 && tracked[0].closed.Load()
+			trackedMu.Unlock()
+			if allClosed {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		trackedMu.Lock()
+		defer trackedMu.Unlock()
+		if len(tracked) != 1 || !tracked[0].closed.Load() {
+			t.Fatalf("expected in-flight server connection to be closed on listener shutdown without leak (count=%d)", len(tracked))
+		}
+	})
+
+	t.Run("non_closewrite_wrapped_conn_no_panic_and_default_60s_timediff", func(t *testing.T) {
+		origin := startMockOriginServer(t)
+		privKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		var shortID [8]byte
+		copy(shortID[:], []byte{9, 8, 7, 6, 5, 4, 3, 2})
+
+		key := detectKey(origin.addr, testMockSNI, 1)
+		GlobalPostHandshakeRecordsLens.Store(key, []int{})
+		GlobalMaxCSSMsgCount.Store(key, 16)
+		t.Cleanup(func() {
+			GlobalPostHandshakeRecordsLens.Delete(key)
+			GlobalMaxCSSMsgCount.Delete(key)
+			detectEntries.Delete(key)
+		})
+
+		var d net.Dialer
+		// Note MaxTimeDiff is intentionally left at 0 (default) to also verify R-8 default 60s enforcement!
+		cfg := &Config{
+			DialContext: d.DialContext,
+			Type:        "tcp",
+			Dest:        origin.addr,
+			ServerNames: map[string]bool{testMockSNI: true},
+			PrivateKey:  privKey,
+			MaxTimeDiff: 0,
+			ShortIds:    map[[8]byte]bool{shortID: true},
+			RootCAs:     origin.certPool,
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		accepted := make(chan *Conn, 8)
+		go func() {
+			for {
+				raw, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					// Wrap in noCloseWriteConn so c.(CloseWriteConn) is FALSE.
+					wrapped := &noCloseWriteConn{Conn: c}
+					if _, ok := any(wrapped).(CloseWriteConn); ok {
+						panic("test bug: noCloseWriteConn must not implement CloseWriteConn")
+					}
+					rc, serr := Server(context.Background(), wrapped, cfg)
+					if serr == nil {
+						accepted <- rc
+					}
+				}(raw)
+			}
+		}()
+
+		// 1) Valid REALITY handshake over non-CloseWriteConn wrapper succeeds without panic.
+		res1, err := dialRealityTestClient(t, ln.Addr().String(), privKey.PublicKey().Bytes(), shortID, origin.certPool, time.Now(), makeDeterministicSeed(92), []string{"http/1.1"})
+		if err != nil || !res1.realityAuthed {
+			t.Fatalf("expected REALITY auth over non-CloseWriteConn wrapper, err=%v authed=%v", err, res1 != nil && res1.realityAuthed)
+		}
+		_ = res1.uConn.Close()
+		select {
+		case sc := <-accepted:
+			_ = sc.Close()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for wrapped REALITY server conn")
+		}
+
+		// 2) ClientHello with -90s timestamp against MaxTimeDiff==0 (!DisableAntiReplay) MUST be rejected
+		// by default 60s window and cleanly fall back over non-CloseWriteConn without panic!
+		resExpired, err := dialRealityTestClient(t, ln.Addr().String(), privKey.PublicKey().Bytes(), shortID, origin.certPool, time.Now().Add(-90*time.Second), makeDeterministicSeed(93), []string{"http/1.1"})
+		if err != nil {
+			t.Fatalf("expected silent fallback over non-CloseWriteConn wrapper, got err=%v", err)
+		}
+		defer resExpired.uConn.Close()
+		if resExpired.realityAuthed || !resExpired.originVerified {
+			t.Fatalf("expected MaxTimeDiff==0 default 60s rejection -> origin fallback, got realityAuthed=%v originVerified=%v", resExpired.realityAuthed, resExpired.originVerified)
+		}
+		status, body, err := doHTTPGetOverConn(resExpired.uConn)
+		if err != nil || status != http.StatusOK || body != testMockOriginBody {
+			t.Fatalf("fallback HTTP over non-CloseWriteConn failed: status=%d body=%q err=%v", status, body, err)
+		}
+	})
 }
 
 func TestVisionReflectionCompatibility(t *testing.T) {
