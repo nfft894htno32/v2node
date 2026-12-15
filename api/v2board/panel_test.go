@@ -253,6 +253,10 @@ func TestParseDNSEnvAndEffectiveShortIds(t *testing.T) {
 	if !reflect.DeepEqual(sidsAllBlank, []string{""}) {
 		t.Fatalf("expected all-blank ShortIds and ShortId to return [\"\"], got %#v", sidsAllBlank)
 	}
+	sidsMergedRotation := (TlsSettings{ShortId: " legacy01 ", ShortIds: []string{"new00002", "legacy01", ""}}).EffectiveShortIds()
+	if !reflect.DeepEqual(sidsMergedRotation, []string{"new00002", "legacy01"}) {
+		t.Fatalf("expected ShortIds and legacy ShortId merged & deduplicated for smooth rotation, got %#v", sidsMergedRotation)
+	}
 }
 
 func TestGetUserListNullAndManagedCertContainment(t *testing.T) {

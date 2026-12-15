@@ -2194,3 +2194,362 @@ func TestVisionReflectionCompatibility(t *testing.T) {
 	// Ensure *net.TCPConn satisfies CloseWriteConn.
 	var _ CloseWriteConn = (*net.TCPConn)(nil)
 }
+
+func TestStealthProfilePolymorphismAndEpochRotation(t *testing.T) {
+	privA, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privB, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Unix(1760000000, 0)
+	cfgSharedKey := &Config{
+		PrivateKey: privA,
+		Dest:       "127.0.0.1:8443",
+		ServerNames: map[string]bool{
+			"sni-hk1.example.com": true,
+			"sni-sg1.example.com": true,
+		},
+	}
+	cfgOtherKey := &Config{
+		PrivateKey:  privB,
+		Dest:        "127.0.0.1:8443",
+		ServerNames: map[string]bool{"sni-hk1.example.com": true},
+	}
+
+	// 1. Multi-SNI behind same PrivateKey/Relay (Topology 1) must derive distinct profiles.
+	pSNI1 := deriveStealthProfile(cfgSharedKey, "sni-hk1.example.com", baseTime)
+	pSNI2 := deriveStealthProfile(cfgSharedKey, "sni-sg1.example.com", baseTime)
+	if pSNI1 == pSNI2 {
+		t.Fatalf("expected distinct stealth profiles across SNIs, got identical %+v", pSNI1)
+	}
+
+	// 2. Different PrivateKey on same SNI must derive distinct profiles.
+	pKeyB := deriveStealthProfile(cfgOtherKey, "sni-hk1.example.com", baseTime)
+	if pSNI1 == pKeyB {
+		t.Fatalf("expected distinct stealth profiles across PrivateKeys, got identical %+v", pSNI1)
+	}
+
+	// 3. Same 6-hour epoch is deterministic; +7 hours rotates profile automatically.
+	pSameEpoch := deriveStealthProfile(cfgSharedKey, "sni-hk1.example.com", baseTime.Add(10*time.Minute))
+	if pSNI1 != pSameEpoch {
+		t.Fatalf("expected deterministic profile within 6h epoch")
+	}
+	pNextEpoch := deriveStealthProfile(cfgSharedKey, "sni-hk1.example.com", baseTime.Add(7*time.Hour))
+	if pSNI1 == pNextEpoch {
+		t.Fatalf("expected 6-hour epoch rotation to morph stealth profile, got identical %+v", pNextEpoch)
+	}
+}
+
+func TestStealthH2BurstIdleWakeupAndZeroSteadyOverhead(t *testing.T) {
+	origin := startMockOriginServer(t)
+
+	var clockNano atomic.Int64
+	clockNano.Store(time.Now().UnixNano())
+	mockNow := func() time.Time {
+		return time.Unix(0, clockNano.Load())
+	}
+
+	fix := startRealityServerFixture(t, origin, func(cfg *Config) {
+		cfg.Time = mockNow
+	})
+
+	c, err := dialRealityTestClient(t, fix.addr, fix.pubKey, fix.shortID, origin.certPool, mockNow(), makeDeterministicSeed(101), []string{"h2", "http/1.1"})
+	if err != nil || !c.realityAuthed {
+		t.Fatalf("REALITY handshake failed: err=%v authed=%v", err, c != nil && c.realityAuthed)
+	}
+	defer c.uConn.Close()
+
+	var srvConn *Conn
+	select {
+	case srvConn = <-fix.accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server Conn")
+	}
+	defer srvConn.Close()
+
+	writeAndMeasureWire := func(payload []byte) int {
+		t.Helper()
+		before := len(c.recorder.ReadBytes())
+		errCh := make(chan error, 1)
+		go func() {
+			_, werr := srvConn.Write(payload)
+			errCh <- werr
+		}()
+		got := make([]byte, len(payload))
+		if _, rerr := io.ReadFull(c.uConn, got); rerr != nil {
+			t.Fatalf("read payload (%dB): %v", len(payload), rerr)
+		}
+		if werr := <-errCh; werr != nil {
+			t.Fatalf("write payload (%dB): %v", len(payload), werr)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("decrypted payload mismatch for %dB write", len(payload))
+		}
+		recs := parseTLSAppRecordWireLens(t, c.recorder.ReadBytes()[before:])
+		if len(recs) != 1 {
+			t.Fatalf("expected 1 TLS record for %dB write, got %v", len(payload), recs)
+		}
+		return recs[0]
+	}
+
+	// 1. Initial burst shapes H2 control frame (48B), inner ServerHello (160B),
+	// inner Certificate+Finished (1800B), and Go H2 4096B flush chunk.
+	for _, size := range []int{48, 160, 1800, 4096} {
+		payload := bytes.Repeat([]byte{byte(size)}, size)
+		wireLen := writeAndMeasureWire(payload)
+		rawUnpadded := 5 + size + 1 + 16
+		if wireLen <= rawUnpadded {
+			t.Fatalf("expected initial burst shaping on %dB write: wireLen=%d <= unpadded=%d", size, wireLen, rawUnpadded)
+		}
+	}
+
+	// 2. Drain remaining initial burst at zero elapsed time; subsequent rapid writes
+	// must incur 0 bytes of padding (zero steady-state streaming overhead).
+	smallChunk := bytes.Repeat([]byte("S"), 512)
+	unpadded512 := 5 + len(smallChunk) + 1 + 16
+	sawZeroOverhead := false
+	for i := 0; i < 20; i++ {
+		if wl := writeAndMeasureWire(smallChunk); wl == unpadded512 {
+			sawZeroOverhead = true
+			break
+		}
+	}
+	if !sawZeroOverhead {
+		t.Fatal("expected burst window to drain to 0 padding during continuous back-to-back streaming")
+	}
+
+	// 3. Advance clock by 40ms (> max 28ms idleGapNs) to simulate a new multiplexed
+	// H2 stream opening on an un-updated mode="auto" long-lived connection.
+	clockNano.Add(int64(40 * time.Millisecond))
+	innerSH := bytes.Repeat([]byte("H"), 180)
+	wireWake := writeAndMeasureWire(innerSH)
+	if wireWake <= 5+len(innerSH)+1+16 {
+		t.Fatalf("expected H2 idle-gap wakeup to re-arm inner-handshake outer padding, got unpadded wireLen=%d", wireWake)
+	}
+}
+
+func TestStealthH2FrameSliverHoldback(t *testing.T) {
+	origin := startMockOriginServer(t)
+	fix := startRealityServerFixture(t, origin, nil)
+
+	c, err := dialRealityTestClient(t, fix.addr, fix.pubKey, fix.shortID, origin.certPool, time.Now(), makeDeterministicSeed(102), []string{"h2", "http/1.1"})
+	if err != nil || !c.realityAuthed {
+		t.Fatalf("REALITY handshake failed: err=%v", err)
+	}
+	defer c.uConn.Close()
+
+	var srvConn *Conn
+	select {
+	case srvConn = <-fix.accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server Conn")
+	}
+	defer srvConn.Close()
+
+	// 16393 bytes = 9-byte HTTP/2 DATA frame header + 16384-byte H2 payload.
+	// Without sliver holdback, greedy maxPlaintext slicing emits [16406, 31] (9B stub).
+	h2FullFrame := make([]byte, 16384+9)
+	_, _ = rand.Read(h2FullFrame)
+
+	before := len(c.recorder.ReadBytes())
+	errCh := make(chan error, 1)
+	go func() {
+		_, werr := srvConn.Write(h2FullFrame)
+		errCh <- werr
+	}()
+	got := make([]byte, len(h2FullFrame))
+	if _, err := io.ReadFull(c.uConn, got); err != nil {
+		t.Fatalf("read 16393B H2 frame: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("write 16393B H2 frame: %v", err)
+	}
+	if !bytes.Equal(got, h2FullFrame) {
+		t.Fatal("16393B H2 frame payload mismatch")
+	}
+
+	recs := parseTLSAppRecordWireLens(t, c.recorder.ReadBytes()[before:])
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 TLS records for 16393B write, got %v", recs)
+	}
+	for i, rl := range recs {
+		if rl < 512+22 {
+			t.Fatalf("record[%d] = %d bytes exposed a tiny H2 frame-header sliver in %v", i, rl, recs)
+		}
+	}
+}
+
+func TestRFC8449RecordSizeLimitEnforcement(t *testing.T) {
+	// 1. Unit check: record_size_limit < 64 MUST be rejected per RFC 8449 §4.
+	validCH := &clientHelloMsg{
+		vers:               VersionTLS12,
+		random:             make([]byte, 32),
+		sessionId:          make([]byte, 32),
+		cipherSuites:       []uint16{TLS_AES_128_GCM_SHA256},
+		compressionMethods: []uint8{0},
+		serverName:         testMockSNI,
+		supportedVersions:  []uint16{VersionTLS13},
+		recordSizeLimit:    512,
+	}
+	marshaledValid, err := validCH.marshalMsg(false)
+	if err != nil {
+		t.Fatalf("marshal validCH: %v", err)
+	}
+	var parsedValid clientHelloMsg
+	if !parsedValid.unmarshal(marshaledValid) || parsedValid.recordSizeLimit != 512 {
+		t.Fatalf("expected recordSizeLimit=512 parsed, got %d", parsedValid.recordSizeLimit)
+	}
+
+	invalidCH := *validCH
+	invalidCH.recordSizeLimit = 63
+	marshaledInvalid, err := invalidCH.marshalMsg(false)
+	if err != nil {
+		t.Fatalf("marshal invalidCH: %v", err)
+	}
+	var parsedInvalid clientHelloMsg
+	if parsedInvalid.unmarshal(marshaledInvalid) {
+		t.Fatal("expected record_size_limit=63 (<64) to be rejected by unmarshal")
+	}
+
+	// 2. E2E REALITY handshake + padded & multi-record writes with client record_size_limit = 512.
+	origin := startMockOriginServer(t)
+	fix := startRealityServerFixture(t, origin, nil)
+
+	rawConn, err := net.DialTimeout("tcp", fix.addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	rec := &recordingConn{Conn: rawConn}
+	authed := false
+	var authKey []byte
+
+	utlsCfg := &utls.Config{
+		ServerName:             testMockSNI,
+		InsecureSkipVerify:     true,
+		SessionTicketsDisabled: true,
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			cert, perr := x509.ParseCertificate(rawCerts[0])
+			if perr != nil {
+				return perr
+			}
+			if pub, ok := cert.PublicKey.(ed25519.PublicKey); ok {
+				h := hmac.New(sha512.New, authKey)
+				h.Write(pub)
+				if bytes.Equal(h.Sum(nil), cert.Signature) {
+					authed = true
+					return nil
+				}
+			}
+			return errors.New("not reality authed")
+		},
+	}
+
+	const clientRSL uint16 = 512
+	uConn := utls.UClient(rec, utlsCfg, utls.HelloCustom)
+	spec := &utls.ClientHelloSpec{
+		CipherSuites: []uint16{
+			utls.TLS_AES_128_GCM_SHA256,
+			utls.TLS_AES_256_GCM_SHA384,
+			utls.TLS_CHACHA20_POLY1305_SHA256,
+		},
+		CompressionMethods: []byte{0},
+		Extensions: []utls.TLSExtension{
+			&utls.SNIExtension{ServerName: testMockSNI},
+			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{utls.X25519, utls.CurveP256}},
+			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}},
+			&utls.ALPNExtension{AlpnProtocols: []string{"h2", "http/1.1"}},
+			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
+				utls.ECDSAWithP256AndSHA256,
+				utls.Ed25519,
+				utls.PSSWithSHA256,
+			}},
+			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{{Group: utls.X25519}}},
+			&utls.PSKKeyExchangeModesExtension{Modes: []uint8{utls.PskModeDHE}},
+			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS13}},
+			&utls.FakeRecordSizeLimitExtension{Limit: clientRSL},
+		},
+	}
+	if err := uConn.ApplyPreset(spec); err != nil {
+		_ = rawConn.Close()
+		t.Fatalf("ApplyPreset: %v", err)
+	}
+	if err := uConn.BuildHandshakeState(); err != nil {
+		_ = rawConn.Close()
+		t.Fatalf("BuildHandshakeState: %v", err)
+	}
+
+	hello := uConn.HandshakeState.Hello
+	hello.SessionId = make([]byte, 32)
+	rawHello, err := hello.Marshal()
+	if err != nil {
+		_ = rawConn.Close()
+		t.Fatalf("Marshal: %v", err)
+	}
+	hello.Raw = rawHello
+	copy(hello.Raw[39:], hello.SessionId)
+	hello.SessionId[0], hello.SessionId[1], hello.SessionId[2] = 1, 8, 24
+	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(time.Now().Unix()))
+	copy(hello.SessionId[8:], fix.shortID[:])
+
+	pubKey, _ := ecdh.X25519().NewPublicKey(fix.pubKey)
+	shared, err := uConn.HandshakeState.State13.KeyShareKeys.Ecdhe.ECDH(pubKey)
+	if err != nil {
+		_ = rawConn.Close()
+		t.Fatalf("ECDH: %v", err)
+	}
+	authKey, _ = hkdf.Key(sha256.New, shared, hello.Random[:20], "REALITY", 32)
+	block, _ := aes.NewCipher(authKey)
+	aeadCipher, _ := cipher.NewGCM(block)
+	aeadCipher.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
+	copy(hello.Raw[39:], hello.SessionId)
+
+	if err := uConn.Handshake(); err != nil || !authed {
+		_ = rawConn.Close()
+		t.Fatalf("Handshake with record_size_limit=512 failed: err=%v authed=%v", err, authed)
+	}
+	defer uConn.Close()
+
+	var srvConn *Conn
+	select {
+	case srvConn = <-fix.accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server Conn")
+	}
+	defer srvConn.Close()
+
+	if srvConn.peerRecordSizeLimit != clientRSL {
+		t.Fatalf("expected server peerRecordSizeLimit=%d, got %d", clientRSL, srvConn.peerRecordSizeLimit)
+	}
+
+	// Both a 200B burst-padded write (whose target bucket > 1000B) and a 2500B multi-record write
+	// must strictly stay <= 5 + 512 + 16 = 533 wire bytes per TLS 1.3 record!
+	maxAllowedWire := 5 + int(clientRSL) + 16
+	for _, sz := range []int{80, 200, 500, 2500} {
+		before := len(rec.ReadBytes())
+		payload := bytes.Repeat([]byte{byte(sz)}, sz)
+		errCh := make(chan error, 1)
+		go func() {
+			_, werr := srvConn.Write(payload)
+			errCh <- werr
+		}()
+		got := make([]byte, sz)
+		if _, rerr := io.ReadFull(uConn, got); rerr != nil {
+			t.Fatalf("read %dB under record_size_limit=512: %v", sz, rerr)
+		}
+		if werr := <-errCh; werr != nil {
+			t.Fatalf("write %dB under record_size_limit=512: %v", sz, werr)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("payload mismatch for %dB", sz)
+		}
+		for _, wl := range parseTLSAppRecordWireLens(t, rec.ReadBytes()[before:]) {
+			if wl > maxAllowedWire {
+				t.Fatalf("RFC 8449 violation on %dB write: wire record %dB exceeds max %dB (record_size_limit=%d)", sz, wl, maxAllowedWire, clientRSL)
+			}
+		}
+	}
+}

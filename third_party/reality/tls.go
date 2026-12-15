@@ -540,6 +540,9 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 				}
 			}
 			_ = conn.SetDeadline(time.Time{})
+			if !config.DisableStealthShaping {
+				hs.c.initStealthShaper(config, sni, hs.c.peerRecordSizeLimit)
+			}
 			hs.c.isHandshakeComplete.Store(true)
 			break
 		}

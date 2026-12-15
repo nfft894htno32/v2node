@@ -1637,3 +1637,242 @@ func TestE2EV2BoardLifecycleAccountingKickDeviceAndSpeedLimits(t *testing.T) {
 		}
 	})
 }
+
+func startServerAppRecordSniffingProxy(t *testing.T, targetAddr string) (proxyPort int, snapshotAppRecordLens func() []int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var mu sync.Mutex
+	var appRecordLens []int
+
+	go func() {
+		for {
+			clientConn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(cConn net.Conn) {
+				defer func() { _ = cConn.Close() }()
+				sConn, derr := net.DialTimeout("tcp", targetAddr, 5*time.Second)
+				if derr != nil {
+					return
+				}
+				defer func() { _ = sConn.Close() }()
+
+				done := make(chan struct{})
+				go func() {
+					_, _ = io.Copy(sConn, cConn)
+					_ = sConn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+					close(done)
+				}()
+
+				var hdr [5]byte
+				for {
+					if _, rerr := io.ReadFull(sConn, hdr[:]); rerr != nil {
+						break
+					}
+					recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+					if recLen < 0 || recLen > 20000 {
+						break
+					}
+					body := make([]byte, recLen)
+					if _, rerr := io.ReadFull(sConn, body); rerr != nil {
+						break
+					}
+					if hdr[0] == 23 { // TLS 1.3 outer ApplicationData
+						mu.Lock()
+						appRecordLens = append(appRecordLens, 5+recLen)
+						mu.Unlock()
+					}
+					full := append(hdr[:], body...)
+					if _, werr := cConn.Write(full); werr != nil {
+						break
+					}
+				}
+				<-done
+			}(clientConn)
+		}
+	}()
+
+	return ln.Addr().(*net.TCPAddr).Port, func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]int(nil), appRecordLens...)
+	}
+}
+
+func TestE2EStealthXHTTPRealityLegacyAndUpdatedSubscribersCoexist(t *testing.T) {
+	echoDest := startRawTCPEchoServer(t)
+	udpEchoAddr := startUDPEchoServer(t)
+
+	const realitySNI = "sni-stealth-xhttp.test"
+	originPort, _, _ := startLocalTLS13OriginServer(t, realitySNI)
+	privKey, pubKey := makeRealityKeyPair(t)
+	serverPort := freeTCPPort(t)
+
+	legacyUUID := "aaaaaaaa-1111-2222-3333-444444444444"
+	updatedUUID := "bbbbbbbb-1111-2222-3333-444444444444"
+
+	// Panel node is upgraded with polymorphic extra (mode="packet-up", narrowed xPaddingBytes,
+	// lowered scMaxEachPostBytes, xmux rotation) AND rotated short_ids + legacy short_id.
+	node := &panel.NodeInfo{
+		Id:       269,
+		Type:     "vless",
+		Security: panel.Reality,
+		Tag:      "e2e-stealth-xhttp-reality",
+		Common: &panel.CommonNode{
+			Protocol:   "vless",
+			ListenIP:   "127.0.0.1",
+			ServerPort: serverPort,
+			Network:    "xhttp",
+			NetworkSettings: json.RawMessage(`{
+				"path": "/093km0edju8g",
+				"mode": "packet-up",
+				"extra": {
+					"xPaddingBytes": "240-460",
+					"scMaxEachPostBytes": "65536-131072",
+					"scMinPostsIntervalMs": "10-25",
+					"noGRPCHeader": true,
+					"xmux": {
+						"maxConcurrency": "8-16",
+						"cMaxReuseTimes": "32-64",
+						"hMaxRequestTimes": "120-240",
+						"hMaxReusableSecs": "300-600"
+					}
+				}
+			}`),
+			TlsSettings: panel.TlsSettings{
+				Dest:        fmt.Sprintf("127.0.0.1:%d", originPort),
+				ServerPort:  panel.FlexString(fmt.Sprintf("%d", originPort)),
+				ServerNames: []string{realitySNI},
+				ShortId:     "01234567",           // held by un-updated subscribers
+				ShortIds:    []string{"89abcdef"}, // newly rotated short_id
+				PrivateKey:  privKey,
+			},
+		},
+	}
+
+	vc, lim := startLiveV2CoreNode(t, node, []panel.UserInfo{
+		{Id: 2001, Uuid: legacyUUID},
+		{Id: 2002, Uuid: updatedUUID},
+	})
+
+	sniffPort, snapshotRecords := startServerAppRecordSniffingProxy(t, fmt.Sprintf("127.0.0.1:%d", serverPort))
+
+	// Client A: Un-updated legacy subscriber!
+	// Uses {"path":"/093km0edju8g","mode":"auto"} (collapses to stream-one over REALITY),
+	// legacy shortId "01234567", and xPaddingBytes "920-990" (outside panel's [240,460], inside legacy [100,1000]).
+	legacyClientJSON := fmt.Sprintf(`{
+		"protocol": "vless",
+		"settings": {
+			"address": "127.0.0.1",
+			"port": %d,
+			"id": %q,
+			"encryption": "none"
+		},
+		"streamSettings": {
+			"network": "splithttp",
+			"security": "reality",
+			"realitySettings": {
+				"serverName": %q,
+				"fingerprint": "chrome",
+				"publicKey": %q,
+				"shortId": "01234567"
+			},
+			"splithttpSettings": {
+				"path": "/093km0edju8g",
+				"mode": "auto",
+				"xPaddingBytes": "920-990"
+			}
+		}
+	}`, sniffPort, legacyUUID, realitySNI, pubKey)
+	legacyClient := startClientXrayInstance(t, legacyClientJSON)
+
+	// Client B: Updated subscriber with full polymorphic extra (mode="packet-up", rotated shortId "89abcdef").
+	updatedClientJSON := fmt.Sprintf(`{
+		"protocol": "vless",
+		"settings": {
+			"address": "127.0.0.1",
+			"port": %d,
+			"id": %q,
+			"encryption": "none"
+		},
+		"streamSettings": {
+			"network": "splithttp",
+			"security": "reality",
+			"realitySettings": {
+				"serverName": %q,
+				"fingerprint": "chrome",
+				"publicKey": %q,
+				"shortId": "89abcdef"
+			},
+			"splithttpSettings": {
+				"path": "/093km0edju8g",
+				"mode": "packet-up",
+				"xPaddingBytes": "240-460",
+				"scMaxEachPostBytes": "65536-131072",
+				"scMinPostsIntervalMs": "10-25",
+				"noGRPCHeader": true,
+				"xmux": {
+					"maxConcurrency": "8-16",
+					"cMaxReuseTimes": "32-64",
+					"hMaxRequestTimes": "120-240",
+					"hMaxReusableSecs": "300-600"
+				}
+			}
+		}
+	}`, sniffPort, updatedUUID, realitySNI, pubKey)
+	updatedClient := startClientXrayInstance(t, updatedClientJSON)
+
+	// 1. Both un-updated legacy subscriber and updated subscriber transfer small bursts (spaced by
+	// >35ms idle gap on multiplexed H2), 256 KiB bulk TCP, and XUDP over the SAME v2node inbound!
+	verifyClientTCPEcho(t, legacyClient, echoDest, 512)
+	time.Sleep(45 * time.Millisecond) // trigger H2 multiplexed stream idle-wakeup shaping
+	verifyClientTCPEcho(t, legacyClient, echoDest, 1400)
+	verifyClientTCPEcho(t, legacyClient, echoDest, 256*1024)
+	verifyClientUDPEcho(t, legacyClient, udpEchoAddr)
+
+	verifyClientTCPEcho(t, updatedClient, echoDest, 1024)
+	verifyClientTCPEcho(t, updatedClient, echoDest, 256*1024)
+	verifyClientUDPEcho(t, updatedClient, udpEchoAddr)
+
+	// 2. Verify accurate per-UID V2Board traffic accounting and online user tracking for both subscribers.
+	traffic, _, err := vc.GetUserTrafficSlice(node.Tag, 0)
+	if err != nil {
+		t.Fatalf("GetUserTrafficSlice failed: %v", err)
+	}
+	byUID := make(map[int]panel.UserTraffic, len(traffic))
+	for _, ut := range traffic {
+		byUID[ut.UID] = ut
+	}
+	for _, uid := range []int{2001, 2002} {
+		ut, ok := byUID[uid]
+		if !ok || ut.Upload < 256*1024 || ut.Download < 256*1024 {
+			t.Fatalf("missing or incomplete traffic stats for UID %d: %+v (all=%+v)", uid, ut, traffic)
+		}
+	}
+	onlinePtr, err := lim.GetOnlineDevice()
+	if err != nil || onlinePtr == nil || len(*onlinePtr) < 2 {
+		t.Fatalf("expected both legacy and updated users reported online, got %+v err=%v", onlinePtr, err)
+	}
+
+	// 3. Verify wire-level outer TLS 1.3 record invariants:
+	//    - No RFC 8446 overflow (> 16406 wire bytes)
+	//    - No 31-byte (9B H2 frame header + 22B TLS overhead) H2 16KiB frame-overflow stubs!
+	recs := snapshotRecords()
+	if len(recs) < 10 {
+		t.Fatalf("expected captured server TLS 1.3 ApplicationData records, got %d", len(recs))
+	}
+	for i, wl := range recs {
+		if wl > 5+16384+1+16 {
+			t.Fatalf("wire record[%d] = %d exceeds TLS 1.3 max ciphertext", i, wl)
+		}
+		if wl == 5+9+1+16 {
+			t.Fatalf("detected unmasked 31-byte H2 16KiB DATA frame-header sliver at record[%d]", i)
+		}
+	}
+}

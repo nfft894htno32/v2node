@@ -144,6 +144,11 @@ type Conn struct {
 	activeCall atomic.Int32
 
 	tmp [16]byte
+
+	// [REALITY] SECTION: RFC 8449 record_size_limit & outer polymorphic shaper
+	peerRecordSizeLimit uint16
+	stealth             *connStealthState
+	// [REALITY] SECTION END
 }
 
 // Access to net.Conn methods.
@@ -191,8 +196,9 @@ func (c *Conn) NetConn() net.Conn {
 // connection, either sending or receiving.
 type halfConn struct {
 	// [REALITY] SECTION: define var
-	handshakeLen [7]int
-	handshakeBuf []byte
+	handshakeLen   [7]int
+	handshakeBuf   []byte
+	nextAppPadding int
 	// [REALITY] SECTION END
 
 	sync.Mutex
@@ -544,11 +550,14 @@ func (hc *halfConn) encrypt(record, payload []byte, rand io.Reader) ([]byte, err
 		}
 
 		if hc.version == VersionTLS13 {
+			appPad := hc.nextAppPadding
+			hc.nextAppPadding = 0
+
 			record = append(record, payload...)
 
 			// Encrypt the actual ContentType and replace the plaintext one.
 			record = append(record, record[0])
-			// [REALITY] SECTION: mimic recorded handshakeLen
+			// [REALITY] SECTION: mimic recorded handshakeLen & apply RFC 8446 §5.4 app padding
 			padding := 0
 			if recordType(record[0]) == recordTypeHandshake && hc.handshakeLen[1] != 0 {
 				switch payload[0] {
@@ -575,6 +584,13 @@ func (hc *halfConn) encrypt(record, payload []byte, rand io.Reader) ([]byte, err
 					return nil, fmt.Errorf("payload[0]: %v, padding: %v", payload[0], padding)
 				}
 				record = append(record, empty[:padding]...)
+			} else if recordType(record[0]) == recordTypeApplicationData && appPad > 0 {
+				if maxPad := maxPlaintext - len(payload); appPad > maxPad {
+					appPad = maxPad
+				}
+				if appPad > 0 {
+					record = append(record, empty[:appPad]...)
+				}
 			}
 			record[0] = byte(recordTypeApplicationData)
 
@@ -1048,14 +1064,18 @@ const (
 // In the interests of simplicity and determinism, this code does not attempt
 // to reset the record size once the connection is idle, however.
 func (c *Conn) maxPayloadSizeForWrite(typ recordType) int {
+	maxLimit := maxPlaintext
+	if typ == recordTypeApplicationData && c.vers == VersionTLS13 && c.peerRecordSizeLimit >= uint16(rfc8449MinRecordLimit) {
+		maxLimit = effectiveMaxContentPlaintext(c.peerRecordSizeLimit)
+	}
 	// [REALITY] SECTION: eliminate Go TLS 1208*(pkt+1) arithmetic record sizing fingerprint on server connections
 	if c.config.DynamicRecordSizingDisabled || typ != recordTypeApplicationData || (!c.isClient && !c.config.EnableDynamicRecordSizing) {
-		return maxPlaintext
+		return maxLimit
 	}
 	// [REALITY] SECTION END
 
 	if c.bytesSent >= recordSizeBoostThreshold {
-		return maxPlaintext
+		return maxLimit
 	}
 
 	// Subtract TLS overheads to get the maximum payload size.
@@ -1086,12 +1106,12 @@ func (c *Conn) maxPayloadSizeForWrite(typ recordType) int {
 	pkt := c.packetsSent
 	c.packetsSent++
 	if pkt > 1000 {
-		return maxPlaintext // avoid overflow in multiply below
+		return maxLimit // avoid overflow in multiply below
 	}
 
 	n := payloadBytes * int(pkt+1)
-	if n > maxPlaintext {
-		n = maxPlaintext
+	if n > maxLimit {
+		n = maxLimit
 	}
 	return n
 }
@@ -1157,8 +1177,17 @@ func (c *Conn) writeRecordLocked(typ recordType, data []byte) (int, error) {
 	var n int
 	for len(data) > 0 {
 		m := len(data)
-		if maxPayload := c.maxPayloadSizeForWrite(typ); m > maxPayload {
+		maxPayload := c.maxPayloadSizeForWrite(typ)
+		if m > maxPayload {
 			m = maxPayload
+			if typ == recordTypeApplicationData && c.stealth != nil && c.isHandshakeComplete.Load() {
+				m = c.stealth.avoidTailSliverLocked(len(data), maxPayload)
+			}
+		}
+		if typ == recordTypeApplicationData && c.stealth != nil && c.isHandshakeComplete.Load() {
+			c.out.nextAppPadding = c.stealth.nextPaddingLocked(m)
+		} else {
+			c.out.nextAppPadding = 0
 		}
 
 		_, outBuf = sliceForAppend(outBuf[:0], recordHeaderLen)

@@ -544,20 +544,25 @@ func (t TlsSettings) EffectiveServerNames() []string {
 }
 
 func (t TlsSettings) EffectiveShortIds() []string {
-	if len(t.ShortIds) > 0 {
-		out := make([]string, 0, len(t.ShortIds))
-		for _, sid := range t.ShortIds {
-			sid = strings.TrimSpace(sid)
-			if sid != "" {
-				out = append(out, sid)
-			}
+	seen := make(map[string]struct{}, len(t.ShortIds)+1)
+	out := make([]string, 0, len(t.ShortIds)+1)
+	for _, sid := range t.ShortIds {
+		sid = strings.TrimSpace(sid)
+		if sid == "" {
+			continue
 		}
-		if len(out) > 0 {
-			return out
+		if _, exists := seen[sid]; !exists {
+			seen[sid] = struct{}{}
+			out = append(out, sid)
 		}
 	}
 	if sid := strings.TrimSpace(t.ShortId); sid != "" {
-		return []string{sid}
+		if _, exists := seen[sid]; !exists {
+			out = append(out, sid)
+		}
+	}
+	if len(out) > 0 {
+		return out
 	}
 	return []string{""}
 }

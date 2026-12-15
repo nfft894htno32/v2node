@@ -122,6 +122,7 @@ const (
 	extensionALPN                    uint16 = 16
 	extensionSCT                     uint16 = 18
 	extensionExtendedMasterSecret    uint16 = 23
+	extensionRecordSizeLimit         uint16 = 28 // RFC 8449
 	extensionSessionTicket           uint16 = 35
 	extensionPreSharedKey            uint16 = 41
 	extensionEarlyData               uint16 = 42
@@ -629,6 +630,9 @@ type Config struct {
 	// sizing on REALITY server connections. Disabled by default to eliminate
 	// Go TLS arithmetic record-size fingerprinting.
 	EnableDynamicRecordSizing bool
+	// DisableStealthShaping disables post-handshake outer TLS 1.3 polymorphic
+	// burst padding and H2 tail-sliver holdback on REALITY server connections.
+	DisableStealthShaping bool
 
 	defaultReplayCache atomic.Pointer[ReplayCache]
 	// [REALITY] SECTION END
@@ -1092,6 +1096,7 @@ func (c *Config) Clone() *Config {
 		PreAuthHandshakeTimeout:   c.PreAuthHandshakeTimeout,
 		HandshakeTimeout:          c.HandshakeTimeout,
 		EnableDynamicRecordSizing: c.EnableDynamicRecordSizing,
+		DisableStealthShaping:     c.DisableStealthShaping,
 		// [REALITY] SECTION END
 		Rand:                                c.Rand,
 		Time:                                c.Time,

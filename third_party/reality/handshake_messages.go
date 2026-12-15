@@ -98,6 +98,7 @@ type clientHelloMsg struct {
 	pskBinders                       [][]byte
 	quicTransportParameters          []byte
 	encryptedClientHello             []byte
+	recordSizeLimit                  uint16
 	// extensions are only populated on the server-side of a handshake
 	extensions []uint16
 }
@@ -161,6 +162,13 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 		exts.AddUint16(extensionQUICTransportParameters)
 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
 			exts.AddBytes(m.quicTransportParameters)
+		})
+	}
+	if m.recordSizeLimit > 0 {
+		// RFC 8449, Section 4
+		exts.AddUint16(extensionRecordSizeLimit)
+		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
+			exts.AddUint16(m.recordSizeLimit)
 		})
 	}
 	if len(m.encryptedClientHello) > 0 {
@@ -571,6 +579,13 @@ func (m *clientHelloMsg) unmarshal(data []byte) bool {
 		case extensionExtendedMasterSecret:
 			// RFC 7627
 			m.extendedMasterSecret = true
+		case extensionRecordSizeLimit:
+			// RFC 8449, Section 4: uint16 in [64, 2^16-1]; values < 64 are invalid.
+			var rsl uint16
+			if !extData.ReadUint16(&rsl) || !extData.Empty() || rsl < uint16(rfc8449MinRecordLimit) {
+				return false
+			}
+			m.recordSizeLimit = rsl
 		case extensionALPN:
 			// RFC 7301, Section 3.1
 			var protoList cryptobyte.String

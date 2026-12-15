@@ -27,15 +27,20 @@ import (
 )
 
 const (
-	// defaultRealityMaxTimeDiffMs is the fallback REALITY MaxTimeDiff (60s, in milliseconds)
+	// defaultRealityMaxTimeDiffMs is the fallback REALITY MaxTimeDiff (180s, in milliseconds)
 	// when the panel omits max_time_diff or sends 0. Paired with the SessionId replay cache,
-	// this closes the infinite replay window while tolerating typical client clock skew.
-	defaultRealityMaxTimeDiffMs uint64 = 60000
+	// 180s prevents false drops on mildly drifted client/NAT clocks while enforcing 0% replay tolerance.
+	defaultRealityMaxTimeDiffMs uint64 = 180000
 	// minRealityMaxTimeDiffMs guards against seconds-vs-milliseconds unit confusion (e.g. 60 instead of 60000),
 	// since REALITY ClientTime has 1-second resolution and <5000ms risks widespread false rejections.
 	minRealityMaxTimeDiffMs uint64 = 5000
 	// maxRealityMaxTimeDiffMs prevents uint64->time.Duration(ms) int64 overflow in xray-core.
 	maxRealityMaxTimeDiffMs uint64 = math.MaxInt64 / uint64(time.Millisecond)
+
+	// Legacy XHTTP client defaults used by un-updated subscribers (mode="auto", xPaddingBytes 100-1000, max POST 1MB).
+	legacyXHTTPDefaultPadMin      int32 = 100
+	legacyXHTTPDefaultPadMax      int32 = 1000
+	legacyXHTTPDefaultMaxPostSize int32 = 1000000
 )
 
 func normalizeOptionalJSONObject(raw json.RawMessage) json.RawMessage {
@@ -440,10 +445,66 @@ func applySplitHTTP3QuicDefaults(sc *coreConf.StreamConfig, mem uint64) {
 	}
 }
 
+func normalizeInboundSplitHTTPCompat(cfg *coreConf.SplitHTTPConfig) {
+	if cfg == nil {
+		return
+	}
+	// 1. Inbound mode="auto" lets xray-core splithttp hub accept stream-one (un-updated
+	// legacy subscribers), stream-up, and packet-up (updated extra subscribers) concurrently.
+	switch strings.ToLower(strings.TrimSpace(cfg.Mode)) {
+	case "", "auto", "packet-up", "stream-up", "stream-one":
+		cfg.Mode = "auto"
+	}
+	// Preserve UplinkDataKey defaults before widening UplinkDataPlacement to "auto"
+	// so SplitHTTPConfig.Build() passes with mode="auto" while hub.go accepts cookie/header/body.
+	switch strings.ToLower(strings.TrimSpace(cfg.UplinkDataPlacement)) {
+	case "cookie":
+		if cfg.UplinkDataKey == "" {
+			cfg.UplinkDataKey = "x_data"
+		}
+		cfg.UplinkDataPlacement = "auto"
+	case "header":
+		if cfg.UplinkDataKey == "" {
+			cfg.UplinkDataKey = "X-Data"
+		}
+		cfg.UplinkDataPlacement = "auto"
+	}
+	// hub.go natively accepts GET uplink whenever seqStr != "" as well as POST uplink;
+	// clearing inbound UplinkHTTPMethod="GET" avoids Build()'s client-only packet-up check.
+	if strings.EqualFold(strings.TrimSpace(cfg.UplinkHTTPMethod), "GET") {
+		cfg.UplinkHTTPMethod = ""
+	}
+	// 2. In standard non-obfs mode, un-updated subscribers send default xPaddingBytes in [100, 1000].
+	// Widen the server inbound acceptance range to the union with [100, 1000] so custom panel
+	// extra.xPaddingBytes never rejects un-updated subscribers with HTTP 400.
+	if !cfg.XPaddingObfsMode && (cfg.XPaddingBytes.From > 0 || cfg.XPaddingBytes.To > 0) {
+		if cfg.XPaddingBytes.From <= 0 || cfg.XPaddingBytes.From > legacyXHTTPDefaultPadMin {
+			cfg.XPaddingBytes.From = legacyXHTTPDefaultPadMin
+		}
+		if cfg.XPaddingBytes.To < legacyXHTTPDefaultPadMax {
+			cfg.XPaddingBytes.To = legacyXHTTPDefaultPadMax
+		}
+	}
+	// 3. Keep server inbound POST size limit >= 1,000,000 bytes so legacy clients never
+	// hit HTTP 413 when panel extra lowers client-side scMaxEachPostBytes chunking.
+	if cfg.ScMaxEachPostBytes.To > 0 && cfg.ScMaxEachPostBytes.To < legacyXHTTPDefaultMaxPostSize {
+		if cfg.ScMaxEachPostBytes.From <= 0 || cfg.ScMaxEachPostBytes.From > legacyXHTTPDefaultMaxPostSize {
+			cfg.ScMaxEachPostBytes.From = legacyXHTTPDefaultMaxPostSize
+		}
+		cfg.ScMaxEachPostBytes.To = legacyXHTTPDefaultMaxPostSize
+	}
+	// 4. Xmux is client-only (unused by hub.go); if panel JSON sets both maxConcurrency and
+	// maxConnections, clear inbound maxConnections so listener Build() does not fail.
+	if cfg.Xmux.MaxConcurrency.To > 0 && cfg.Xmux.MaxConnections.To > 0 {
+		cfg.Xmux.MaxConnections = coreConf.Int32Range{}
+	}
+}
+
 func unmarshalSplitHTTPSettings(raw json.RawMessage) (*coreConf.SplitHTTPConfig, error) {
 	raw = normalizeOptionalJSONObject(raw)
 	if len(raw) == 0 {
 		cfg := &coreConf.SplitHTTPConfig{}
+		normalizeInboundSplitHTTPCompat(cfg)
 		applySplitHTTPPerformanceDefaults(cfg, sysmem.TotalBytes())
 		return cfg, nil
 	}
@@ -453,6 +514,7 @@ func unmarshalSplitHTTPSettings(raw json.RawMessage) (*coreConf.SplitHTTPConfig,
 	}
 	if topMap == nil {
 		cfg := &coreConf.SplitHTTPConfig{}
+		normalizeInboundSplitHTTPCompat(cfg)
 		applySplitHTTPPerformanceDefaults(cfg, sysmem.TotalBytes())
 		return cfg, nil
 	}
@@ -497,6 +559,7 @@ func unmarshalSplitHTTPSettings(raw json.RawMessage) (*coreConf.SplitHTTPConfig,
 		return nil, fmt.Errorf("unmarshal xhttp settings error: %s", err)
 	}
 	cfg.Extra = nil
+	normalizeInboundSplitHTTPCompat(cfg)
 	applySplitHTTPPerformanceDefaults(cfg, sysmem.TotalBytes())
 	return cfg, nil
 }
@@ -512,6 +575,7 @@ func applyStreamNetwork(network string, rawSettings json.RawMessage) (*coreConf.
 		sc := &coreConf.StreamConfig{Network: &t}
 		if norm == "splithttp" || norm == "xhttp" {
 			cfg := &coreConf.SplitHTTPConfig{}
+			normalizeInboundSplitHTTPCompat(cfg)
 			applySplitHTTPPerformanceDefaults(cfg, sysmem.TotalBytes())
 			sc.SplitHTTPSettings = cfg
 		}

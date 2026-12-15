@@ -348,6 +348,47 @@ func TestStage2BInboundAndCustomConfigEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("SplitHTTP_LegacySubscriberBackwardCompatNormalization", func(t *testing.T) {
+		raw := json.RawMessage(`{
+			"path": "/093km0edju8g",
+			"mode": "packet-up",
+			"extra": {
+				"xPaddingBytes": "220-480",
+				"scMaxEachPostBytes": "131072-262144",
+				"uplinkDataPlacement": "cookie",
+				"uplinkHTTPMethod": "GET",
+				"noGRPCHeader": true,
+				"xmux": {
+					"maxConcurrency": "8-16",
+					"maxConnections": "2-4",
+					"cMaxReuseTimes": "32-64"
+				}
+			}
+		}`)
+		cfg, err := unmarshalSplitHTTPSettings(raw)
+		if err != nil {
+			t.Fatalf("unmarshalSplitHTTPSettings failed: %v", err)
+		}
+		if cfg.Mode != "auto" {
+			t.Fatalf("expected inbound Mode normalized to auto so legacy stream-one and new packet-up coexist, got %q", cfg.Mode)
+		}
+		if cfg.UplinkDataPlacement != "auto" || cfg.UplinkDataKey != "x_data" {
+			t.Fatalf("expected inbound UplinkDataPlacement=auto with UplinkDataKey=x_data preserved, got placement=%q key=%q", cfg.UplinkDataPlacement, cfg.UplinkDataKey)
+		}
+		if cfg.XPaddingBytes.From != 100 || cfg.XPaddingBytes.To != 1000 {
+			t.Fatalf("expected non-obfs inbound XPaddingBytes widened to [100,1000] union, got [%d,%d]", cfg.XPaddingBytes.From, cfg.XPaddingBytes.To)
+		}
+		if cfg.ScMaxEachPostBytes.To < 1000000 {
+			t.Fatalf("expected inbound ScMaxEachPostBytes.To >= 1000000 for legacy compat, got %d", cfg.ScMaxEachPostBytes.To)
+		}
+		if cfg.Xmux.MaxConnections.To != 0 || cfg.Xmux.MaxConcurrency.To != 16 {
+			t.Fatalf("expected inbound Xmux conflict resolved in favor of MaxConcurrency, got conn=%+v conc=%+v", cfg.Xmux.MaxConnections, cfg.Xmux.MaxConcurrency)
+		}
+		if _, err := cfg.Build(); err != nil {
+			t.Fatalf("normalized SplitHTTP cfg.Build() failed: %v", err)
+		}
+	})
+
 	t.Run("Hysteria2_PartialZeroBandwidthUsesBrutal", func(t *testing.T) {
 		certPEM, keyPEM := mustTempCertPair(t)
 		node := &panel.NodeInfo{
@@ -629,34 +670,34 @@ func TestBuildInboundRealityMaxTimeDiffAndHardening(t *testing.T) {
 		wantDuration time.Duration
 	}{
 		{
-			name:         "Omitted_UsesDefault60s",
+			name:         "Omitted_UsesDefault180s",
 			extraJSON:    ``,
 			wantProtoMs:  defaultRealityMaxTimeDiffMs,
-			wantDuration: 60 * time.Second,
+			wantDuration: 180 * time.Second,
 		},
 		{
-			name:         "ZeroNumeric_UsesDefault60s",
+			name:         "ZeroNumeric_UsesDefault180s",
 			extraJSON:    `,"max_time_diff":0`,
 			wantProtoMs:  defaultRealityMaxTimeDiffMs,
-			wantDuration: 60 * time.Second,
+			wantDuration: 180 * time.Second,
 		},
 		{
-			name:         "ZeroString_UsesDefault60s",
+			name:         "ZeroString_UsesDefault180s",
 			extraJSON:    `,"max_time_diff":"0"`,
 			wantProtoMs:  defaultRealityMaxTimeDiffMs,
-			wantDuration: 60 * time.Second,
+			wantDuration: 180 * time.Second,
 		},
 		{
-			name:         "EmptyString_UsesDefault60s",
+			name:         "EmptyString_UsesDefault180s",
 			extraJSON:    `,"max_time_diff":""`,
 			wantProtoMs:  defaultRealityMaxTimeDiffMs,
-			wantDuration: 60 * time.Second,
+			wantDuration: 180 * time.Second,
 		},
 		{
-			name:         "Null_UsesDefault60s",
+			name:         "Null_UsesDefault180s",
 			extraJSON:    `,"max_time_diff":null`,
 			wantProtoMs:  defaultRealityMaxTimeDiffMs,
-			wantDuration: 60 * time.Second,
+			wantDuration: 180 * time.Second,
 		},
 		{
 			name:         "ExplicitNumeric_Preserved",

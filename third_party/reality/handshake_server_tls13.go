@@ -129,6 +129,7 @@ func (hs *serverHandshakeStateTLS13) handshake() error {
 		}
 
 		c.serverName = hs.clientHello.serverName
+		c.peerRecordSizeLimit = hs.clientHello.recordSizeLimit
 	}
 	/*
 		if err := hs.checkForResumption(); err != nil {
@@ -373,6 +374,7 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
 	}
 
 	c.serverName = hs.clientHello.serverName
+	c.peerRecordSizeLimit = hs.clientHello.recordSizeLimit
 	return nil
 }
 
@@ -797,7 +799,8 @@ func illegalClientHelloChange(ch, ch1 *clientHelloMsg) bool {
 		!bytes.Equal(ch.secureRenegotiation, ch1.secureRenegotiation) ||
 		ch.scts != ch1.scts ||
 		!bytes.Equal(ch.cookie, ch1.cookie) ||
-		!bytes.Equal(ch.pskModes, ch1.pskModes)
+		!bytes.Equal(ch.pskModes, ch1.pskModes) ||
+		ch.recordSizeLimit != ch1.recordSizeLimit
 }
 
 func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
