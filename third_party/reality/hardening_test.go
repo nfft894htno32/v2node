@@ -2255,6 +2255,7 @@ func TestStealthH2BurstIdleWakeupAndZeroSteadyOverhead(t *testing.T) {
 
 	fix := startRealityServerFixture(t, origin, func(cfg *Config) {
 		cfg.Time = mockNow
+		cfg.EnableStealthShaping = true
 	})
 
 	c, err := dialRealityTestClient(t, fix.addr, fix.pubKey, fix.shortID, origin.certPool, mockNow(), makeDeterministicSeed(101), []string{"h2", "http/1.1"})
@@ -2334,7 +2335,9 @@ func TestStealthH2BurstIdleWakeupAndZeroSteadyOverhead(t *testing.T) {
 
 func TestStealthH2FrameSliverHoldback(t *testing.T) {
 	origin := startMockOriginServer(t)
-	fix := startRealityServerFixture(t, origin, nil)
+	fix := startRealityServerFixture(t, origin, func(cfg *Config) {
+		cfg.EnableStealthShaping = true
+	})
 
 	c, err := dialRealityTestClient(t, fix.addr, fix.pubKey, fix.shortID, origin.certPool, time.Now(), makeDeterministicSeed(102), []string{"h2", "http/1.1"})
 	if err != nil || !c.realityAuthed {
@@ -2417,7 +2420,9 @@ func TestRFC8449RecordSizeLimitEnforcement(t *testing.T) {
 
 	// 2. E2E REALITY handshake + padded & multi-record writes with client record_size_limit = 512.
 	origin := startMockOriginServer(t)
-	fix := startRealityServerFixture(t, origin, nil)
+	fix := startRealityServerFixture(t, origin, func(cfg *Config) {
+		cfg.EnableStealthShaping = true
+	})
 
 	rawConn, err := net.DialTimeout("tcp", fix.addr, 5*time.Second)
 	if err != nil {
@@ -2551,5 +2556,97 @@ func TestRFC8449RecordSizeLimitEnforcement(t *testing.T) {
 				t.Fatalf("RFC 8449 violation on %dB write: wire record %dB exceeds max %dB (record_size_limit=%d)", sz, wl, maxAllowedWire, clientRSL)
 			}
 		}
+	}
+}
+
+func TestStealthTransportIsolationRawTCPvsNewListener(t *testing.T) {
+	origin := startMockOriginServer(t)
+
+	// 1. Direct Server() (used by tcp/hub.go for VLESS+TCP+xtls-rprx-vision+REALITY)
+	// MUST NOT double-pad Vision's native single-MSS handshake packets by default.
+	rawTCPFix := startRealityServerFixture(t, origin, nil)
+	cRaw, err := dialRealityTestClient(t, rawTCPFix.addr, rawTCPFix.pubKey, rawTCPFix.shortID, origin.certPool, time.Now(), makeDeterministicSeed(105), []string{"h2", "http/1.1"})
+	if err != nil || !cRaw.realityAuthed {
+		t.Fatalf("raw TCP REALITY handshake failed: err=%v", err)
+	}
+	defer cRaw.uConn.Close()
+
+	var srvRaw *Conn
+	select {
+	case srvRaw = <-rawTCPFix.accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for raw TCP server Conn")
+	}
+	defer srvRaw.Close()
+
+	visionPacket := bytes.Repeat([]byte("V"), 1150) // typical Vision single-MSS padded record
+	beforeRaw := len(cRaw.recorder.ReadBytes())
+	errCh := make(chan error, 1)
+	go func() {
+		_, werr := srvRaw.Write(visionPacket)
+		errCh <- werr
+	}()
+	gotRaw := make([]byte, len(visionPacket))
+	if _, err := io.ReadFull(cRaw.uConn, gotRaw); err != nil {
+		t.Fatalf("read raw TCP Vision packet: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("write raw TCP Vision packet: %v", err)
+	}
+	recsRaw := parseTLSAppRecordWireLens(t, cRaw.recorder.ReadBytes()[beforeRaw:])
+	wantExactRaw := 5 + len(visionPacket) + 1 + 16
+	if len(recsRaw) != 1 || recsRaw[0] != wantExactRaw {
+		t.Fatalf("raw TCP+REALITY (Vision path) should emit exact %dB wire record without H2 double-padding, got %v", wantExactRaw, recsRaw)
+	}
+
+	// 2. NewListener() (used by splithttp/hub.go for VLESS+XHTTP+REALITY and grpc/hub.go)
+	// MUST automatically enable polymorphic outer stealth shaping without extra config flags.
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	h2Cfg := rawTCPFix.config.Clone()
+	h2Ln := NewListener(rawLn, h2Cfg)
+	defer h2Ln.Close()
+
+	acceptedH2 := make(chan net.Conn, 1)
+	go func() {
+		conn, aerr := h2Ln.Accept()
+		if aerr == nil {
+			acceptedH2 <- conn
+		}
+	}()
+
+	cH2, err := dialRealityTestClient(t, rawLn.Addr().String(), rawTCPFix.pubKey, rawTCPFix.shortID, origin.certPool, time.Now(), makeDeterministicSeed(106), []string{"h2", "http/1.1"})
+	if err != nil || !cH2.realityAuthed {
+		t.Fatalf("NewListener REALITY handshake failed: err=%v", err)
+	}
+	defer cH2.uConn.Close()
+
+	var srvH2 net.Conn
+	select {
+	case srvH2 = <-acceptedH2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for NewListener Conn")
+	}
+	defer srvH2.Close()
+
+	h2ControlFrame := bytes.Repeat([]byte("H"), 64)
+	beforeH2 := len(cH2.recorder.ReadBytes())
+	go func() {
+		_, werr := srvH2.Write(h2ControlFrame)
+		errCh <- werr
+	}()
+	gotH2 := make([]byte, len(h2ControlFrame))
+	if _, err := io.ReadFull(cH2.uConn, gotH2); err != nil {
+		t.Fatalf("read NewListener H2 packet: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("write NewListener H2 packet: %v", err)
+	}
+	recsH2 := parseTLSAppRecordWireLens(t, cH2.recorder.ReadBytes()[beforeH2:])
+	unpaddedH2 := 5 + len(h2ControlFrame) + 1 + 16
+	if len(recsH2) != 1 || recsH2[0] <= unpaddedH2 {
+		t.Fatalf("NewListener (XHTTP+REALITY path) must auto-enable outer stealth shaping: got %v <= unpadded %dB", recsH2, unpaddedH2)
 	}
 }

@@ -540,7 +540,7 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 				}
 			}
 			_ = conn.SetDeadline(time.Time{})
-			if !config.DisableStealthShaping {
+			if config.EnableStealthShaping && !config.DisableStealthShaping {
 				hs.c.initStealthShaper(config, sni, hs.c.peerRecordSizeLimit)
 			}
 			hs.c.isHandshakeComplete.Store(true)
@@ -643,10 +643,18 @@ func (l *listener) Accept() (net.Conn, error) {
 // The configuration config must be non-nil and must include
 // at least one certificate or else set GetCertificate.
 func NewListener(inner net.Listener, config *Config) net.Listener {
-	go DetectPostHandshakeRecordsLens(config)
+	lCfg := config
+	if lCfg != nil && !lCfg.DisableStealthShaping && !lCfg.EnableStealthShaping {
+		if !lCfg.DisableAntiReplay {
+			_ = lCfg.getReplayCache()
+		}
+		lCfg = lCfg.Clone()
+		lCfg.EnableStealthShaping = true
+	}
+	go DetectPostHandshakeRecordsLens(lCfg)
 	l := new(listener)
 	l.Listener = inner
-	l.config = config
+	l.config = lCfg
 	l.conns = make(chan net.Conn)
 	l.acceptDone = make(chan struct{})
 	go func() {

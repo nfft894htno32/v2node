@@ -128,7 +128,7 @@ type connStealthState struct {
 }
 
 func (c *Conn) initStealthShaper(cfg *Config, sni string, peerRecordSizeLimit uint16) {
-	if cfg == nil || cfg.DisableStealthShaping {
+	if cfg == nil || !cfg.EnableStealthShaping || cfg.DisableStealthShaping {
 		return
 	}
 	nowFn := time.Now

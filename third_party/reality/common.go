@@ -630,8 +630,16 @@ type Config struct {
 	// sizing on REALITY server connections. Disabled by default to eliminate
 	// Go TLS arithmetic record-size fingerprinting.
 	EnableDynamicRecordSizing bool
-	// DisableStealthShaping disables post-handshake outer TLS 1.3 polymorphic
+	// EnableStealthShaping enables post-handshake outer TLS 1.3 polymorphic
 	// burst padding and H2 tail-sliver holdback on REALITY server connections.
+	// NewListener (used by HTTP/2 transports: XHTTP+REALITY and gRPC+REALITY)
+	// enables this automatically unless DisableStealthShaping is set, while
+	// direct Server() callers (raw TCP+REALITY: VLESS+TCP+xtls-rprx-vision,
+	// Trojan+TCP, AnyTLS+TCP) stay unshaped by default so Vision's native
+	// single-MSS handshake padding and splice transition remain 100% unaltered.
+	EnableStealthShaping bool
+	// DisableStealthShaping disables post-handshake outer TLS 1.3 polymorphic
+	// burst padding and H2 tail-sliver holdback even on NewListener connections.
 	DisableStealthShaping bool
 
 	defaultReplayCache atomic.Pointer[ReplayCache]
@@ -1096,6 +1104,7 @@ func (c *Config) Clone() *Config {
 		PreAuthHandshakeTimeout:   c.PreAuthHandshakeTimeout,
 		HandshakeTimeout:          c.HandshakeTimeout,
 		EnableDynamicRecordSizing: c.EnableDynamicRecordSizing,
+		EnableStealthShaping:      c.EnableStealthShaping,
 		DisableStealthShaping:     c.DisableStealthShaping,
 		// [REALITY] SECTION END
 		Rand:                                c.Rand,
